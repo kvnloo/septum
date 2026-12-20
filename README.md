@@ -13,6 +13,11 @@ Beating a plain 5 µm expansion on all-cell cytoplasm F1 remains our open target
 Version 0.3.0 runs a deterministic C++20/OpenMP solver with optional nuclear priors and an optional FP64 CUDA backend, with zero user-facing tuning knobs. Every internal constant is audited in [METHOD.md](METHOD.md) and [C3_CONSTANT_AUDIT.md](C3_CONSTANT_AUDIT.md) under a uniform 0.02 perturbation threshold (18 open cliff constants remain, none closed as kept; up from 17 in 0.3.0 after tracking the 64-nucleus prior DM neighbor count separately).
 
 
+## Known issues (0.3.1)
+
+- **Lower transcript assignment on tissue with large polarized cells (regression vs. 0.2.0):** On public 10x Xenium human kidney 500 µm ROIs (prior-assisted, vendor reference is a 15 µm nuclear expansion), versions 0.3.0 and 0.3.1 assign fewer transcripts than 0.2.0. On healthy kidney (86,340 transcripts), unassigned transcripts rise from **20.5%** (0.2.0) to **37.8%** (0.3.0/0.3.1), strict 1:1 cytoplasm F1 drops from **0.5875** to **0.5591** (−0.0284), and apical proximal-tubule markers are mostly dropped (73.8%–85.5% unassigned vs. 33.5%–43.9% in 0.2.0: GATM 81.3%, RIDA 85.5%, GLYATL1 76.8%, BBOX1 82.5%, RBP5 73.8%, S100A1 82.6%).
+- **Second section & cause (fix in progress as 0.3.2):** On kidney cancer (54,806 transcripts), unassigned transcripts rise from **9.5%** to **15.2%** and strict 1:1 cytoplasm F1 drops from **0.7673** to **0.7446** (−0.0227). Cause: the estimate of how far a cell extends beyond its nucleus (`sigma_surf`) drops from 2.96 µm in 0.2.0 to 1.88 µm in 0.3.0/0.3.1 on healthy kidney (2.92 to 1.58 µm on kidney cancer) because it shrinks as the fit iterates, truncating distant apical cytoplasm which the background profile then absorbs. A fix is in progress as 0.3.2.
+
 ## Fixed in 0.3.1
 
 - **Local 64-nucleus prior-mode null calibration:** Replaced the dataset-pooled paired-annulus test (whose negative bias was squared two-sided and triggered on 200,000+ fake-prior runs) with local 64-nucleus neighborhood concordance combining the local signal field with conservative Kish-weighted Dirichlet-Multinomial overdispersion, and fixed weighted-row expectation (2,000 to 0 false cells on 400k weighted noise).
