@@ -81,10 +81,14 @@ def load_transcripts(
 
     import pandas as pd
     suffixes = [s.lower() for s in p.suffixes]
+    is_tsv = bool(suffixes) and (
+        suffixes[-1] == ".tsv"
+        or (len(suffixes) >= 2 and suffixes[-2] == ".tsv" and suffixes[-1] in (".gz", ".bz2", ".xz", ".zst"))
+    )
     if p.suffix.lower() == ".parquet":
         import pyarrow.parquet as pq
         df = pq.read_table(p).to_pandas()
-    elif ".tsv" in suffixes:
+    elif is_tsv:
         df = pd.read_csv(p, sep="\t")
     else:
         df = pd.read_csv(p)
@@ -158,8 +162,15 @@ def load_transcripts(
             ov_str, ov_na = _decode_str_with_missing(ov_s, pd)
             ov = np.zeros(len(ov_str), dtype=np.bool_)
             for idx_o in np.flatnonzero(~ov_na):
-                if ov_str[idx_o].strip().lower() in ("true", "1", "1.0"):
+                tok = ov_str[idx_o].strip().lower()
+                if tok in ("true", "1", "1.0"):
                     ov[idx_o] = True
+                elif tok not in ("false", "0", "0.0", ""):
+                    try:
+                        if float(tok) == 1.0:
+                            ov[idx_o] = True
+                    except ValueError:
+                        pass
         cs, cs_na = _decode_str_with_missing(df["cell_id"], pd)
         un = (~ov) | cs_na | np.isin(cs, _UNASSIGNED_STRS)
         prior = np.zeros(len(df), dtype=np.int64)

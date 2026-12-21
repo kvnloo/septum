@@ -18,14 +18,15 @@ def test_load_transcripts_string_and_binary_overlaps_nucleus(tmp_path: Path):
 
     p_str = tmp_path / "xenium_str.parquet"
     pq.write_table(pa.table({
-        "x": pa.array([0.0, 1.0, 2.0, 3.0, 4.0]),
-        "y": pa.array([0.0, 1.0, 2.0, 3.0, 4.0]),
-        "gene": pa.array(["G0", "G1", "G0", "G1", "G0"]),
-        "overlaps_nucleus": pa.array(["True", "False", "true", "1", "1.9"]),
-        "cell_id": pa.array(["c1", "c1", "c2", "c3", "c4"]),
+        "x": pa.array([0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0]),
+        "y": pa.array([0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0]),
+        "gene": pa.array(["G0", "G1", "G0", "G1", "G0", "G1", "G0"]),
+        "overlaps_nucleus": pa.array(["True", "False", "true", "1", "1.9", "1.00", "1e0"]),
+        "cell_id": pa.array(["c1", "c1", "c2", "c3", "c4", "c5", "c6"]),
     }), p_str)
     d_str = load_transcripts(p_str)["prior_cell_id"]
     assert d_str[0] > 0 and d_str[1] == 0 and d_str[2] > 0 and d_str[3] > 0 and d_str[4] == 0
+    assert d_str[5] > 0 and d_str[6] > 0
 
     p_bin = tmp_path / "xenium_bin.parquet"
     pq.write_table(pa.table({
@@ -52,6 +53,13 @@ def test_load_transcripts_tsv_and_tsv_gz(tmp_path: Path):
         d = load_transcripts(path)
         np.testing.assert_allclose(d["x"], [0.5, 2.5])
         assert d["gene_names"] == ["G0", "G1"]
+
+    # Non-trailing ".tsv" in filename must still parse as CSV
+    p_csv = tmp_path / "x.tsv.bak.csv"
+    p_csv.write_text("x,y,gene\n0.5,1.5,G0\n2.5,3.5,G1\n", encoding="utf-8")
+    d_csv = load_transcripts(p_csv)
+    np.testing.assert_allclose(d_csv["x"], [0.5, 2.5])
+    assert d_csv["gene_names"] == ["G0", "G1"]
 
 
 def test_zero_cell_anndata_preserves_numeric_obs_dtypes(tmp_path: Path):
