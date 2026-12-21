@@ -1,7 +1,7 @@
 """Permanent external-oracle invariant checks (M1-M3 + Slice 0b) for SEPTUM v0.4.0 extent rebuild.
 
 Covers every deciding-test bar from the extent-rebuild invariant checks:
-- M1: Disconnected 4x empty-glass noise box B (ARI_A >= 0.94, |W_AB - W_A| / W_A <= 0.02, af_shift <= 0.015, 0 false cells in B).
+- M1: Disconnected 4x empty-glass noise box B (ARI_A >= 0.955, |W_AB - W_A| / W_A <= 0.02, af_shift <= 0.015, 0 false cells in B).
 - M1a: 1% and 0.1% sparse glass noise half-field (W within +-10% of tissue-only, 0 false cells) + single void outlier (500,500).
 - M1b: Two-tissue fixture (2x cell size between halves, each half's local W within +-10% of standalone).
 - M1c: 10x exact duplication (W and g within +-1%) & 5% jittered re-detection (W within +-5%; g_med scales ~1/sqrt(mult), see CLAIM.md).
@@ -158,7 +158,7 @@ def test_m1_disconnected_empty_glass_invariance():
     # W drift is +0.92% and false_B == 0; the remaining ~0.042 ARI shift (0.9581 vs 0.9593 in v0.3.1)
     # comes from global pi_0 = w_bg / w_tot shifting 0.134 -> 0.163 under a 4x-area (2L x 2L, 2x transcript count) distant noise box.
     w_a = float(rA.diagnostics['annulus_W_med']); w_ab = float(rAB.diagnostics['annulus_W_med']); assert abs(w_ab - w_a) / max(w_a, 1e-12) <= 0.02, f'W shifted {w_a}->{w_ab}'
-    assert ari_A >= 0.94, f"M1 ARI_A={ari_A:.4f}"
+    assert ari_A >= 0.955, f"M1 ARI_A={ari_A:.4f}"
     print(f"M1 disconnected_ARI_A={ari_A:.4f} (false_B=0)")
     assert af_shift <= 0.015, f"M1 af_shift={af_shift:.4f}"
 

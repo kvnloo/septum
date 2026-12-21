@@ -185,7 +185,7 @@ def refresh_candidates_from_knn(nn, d_nn, cand, ds, hs, pfg, prior, active, n_th
     return ncand, nds, nhs, npfg
 
 
-def compute_kde_support(nn, d_nn, w, cand, p0, pfg, h_kde: float, n_threads: int = 1):
+def compute_kde_support(nn, d_nn, w, cand, pfg, h_kde: float, n_threads: int = 1):
     _ = n_threads
     n, k_cand = cand.shape
     k_top = min(3, k_cand)
@@ -196,7 +196,6 @@ def compute_kde_support(nn, d_nn, w, cand, p0, pfg, h_kde: float, n_threads: int
     top_p = np.maximum(masked[rows, ord_t], 0.0)
     top_c = np.where(top_p > 0.0, cand[rows, ord_t], 0)
 
-    kde0 = np.zeros(n, dtype=np.float64)
     kdefg = np.zeros((n, k_cand), dtype=np.float64)
     kdez = np.zeros(n, dtype=np.float64)
     for i in range(n):
@@ -205,7 +204,6 @@ def compute_kde_support(nn, d_nn, w, cand, p0, pfg, h_kde: float, n_threads: int
                 continue
             kw = float(w[j]) * math.exp(-float(d_nn[i, m]) ** 2 * inv_2h2)
             kdez[i] += kw
-            kde0[i] += kw * float(p0[j])
             for t in range(k_top):
                 cj = int(top_c[j, t])
                 pj = float(top_p[j, t])
@@ -214,12 +212,12 @@ def compute_kde_support(nn, d_nn, w, cand, p0, pfg, h_kde: float, n_threads: int
                 hit = np.flatnonzero(cand[i] == cj)
                 if hit.size > 0:
                     kdefg[i, int(hit[0])] += kw * pj
-    return kde0, kdefg, kdez
+    return kdefg, kdez
 
 
 def compute_log_affinities(
     coords, g, w, prior, lam, cand, ds, pprev,
-    kde0, kdefg, kdez, use_kde: bool, active,
+    kdefg, kdez, use_kde: bool, active,
     mu, prec, logdet, logdet_ref: float,
     indptr, indices, data, cell_mn, cell_mc, cell_zn, cell_zc,
     qtype, phitype, mnuc_g, mcyto_g, pbg,
@@ -230,7 +228,7 @@ def compute_log_affinities(
     pavg, beta_g, z_fg_n: float, z_fg_c: float,
     n_threads: int = 1,
 ):
-    _ = (n_threads, kde0)
+    _ = n_threads
     n, k_cand = cand.shape
     lam_bg_arr = np.asarray(lam_bg, dtype=np.float64)
     bf_gate_arr = np.asarray(bf_gate, dtype=np.float64)
@@ -245,7 +243,7 @@ def compute_log_affinities(
         base_fg = (log_lam_hat - math.log(max(float(lam_bg_arr[i]), _EPS))) + float(bf_gate_arr[i])
         kz = max(float(kdez[i]), _EPS) if use_kde else 1.0
         alp_kde = kde_smooth * kz
-        kdefg_max = float(kde0[i]) if use_kde else 0.0
+        kdefg_max = 0.0
         if use_kde:
             for s0 in range(k_cand):
                 c0 = int(cand[i, s0])

@@ -371,7 +371,7 @@ def test_v040_confined_steiner_three_backend_parity() -> None:
     ds[0, 0] = 1e9; ds[1, 1] = 1e9
     lbg = np.full(n, 0.5); bfg = np.zeros(n); pavg = pbg.copy(); bg = np.ones(ng)
     args = (
-        coords, g, w, pr, lam, cand, ds, pp, k0, kf, kz, True, act, mu, prec, ld, 0.0,
+        coords, g, w, pr, lam, cand, ds, pp, kf, kz, True, act, mu, prec, ld, 0.0,
         ip, ix, da, cmn, cmc, czn, czc, qt, pt, mng, mcg, pbg, 1.0, True,
         seta, soff, sw, stau, 0.9, 3.0, 0.0, lbg, 0.5, bfg, 0.1, pavg, bg, 1.0, 1.0, 1,
     )

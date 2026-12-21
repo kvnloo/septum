@@ -173,6 +173,7 @@ def load_transcripts(
                             ov[idx_o] = True
                     except ValueError:
                         pass
+            del ov_str, ov_na
         cs, cs_na = _decode_str_with_missing(df["cell_id"], pd)
         un = (~ov) | cs_na | np.isin(cs, _UNASSIGNED_STRS)
         prior = np.zeros(len(df), dtype=np.int64)

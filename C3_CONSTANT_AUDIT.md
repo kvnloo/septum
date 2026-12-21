@@ -1,4 +1,4 @@
-# SEPTUM C3 Constant-Cliff Audit (v0.6.0)
+# SEPTUM C3 Constant-Cliff Audit (v0.7.0)
 
 **Audited `src/` commit:** `6eed3928ec024fe57a11be962e92dfd4e28a88c3` (version `0.3.1` patch on `src/septum/solver.py` on top of `46da1ac`; deleted global paired-annulus literals `1.5`, `>= 3`, `>= 4`; reused `_K_ANC = 64` as the local prior DM neighbor count `_K_ANC_DM`, tracked below as a separate open `CLIFF/HEURISTIC` row -> **18** open rows; compiled C++20/OpenMP + reference + CUDA FP64 backends).
 
@@ -213,3 +213,11 @@ Version `0.5.0` ships directly over `0.3.1` (`0.4.0` was held off PyPI). It dele
 | `steiner_left_h` | 0.0000 | `—` | 0 | [False, False] | HARMLESS_FLAT |
 | `steiner_right_h` | 0.0000 | `—` | 0 | [True, True] | HARMLESS_FLAT |
 | `surface_offset` | 0.1391 | `hi.s4_bg:-0.1391` | 0 | [True, True] | CLIFF/HEURISTIC (open, prior) |
+
+## 7. v0.7.0 Re-Sweep (`57` Probes: `28` Entries × `0.5× / 2.0×` + `base`, `base_src_sha256 = be94aec32308e7ef...`)
+
+- **Zero new heuristic constants added in `v0.7.0`:** Signal-weighted `O(n)` quickselect `_wquant_1d` (base-case cutoff `64` is `INFRA/TILE`; `1e-12`, `1e-9`, `1e-6` positive-sum/scale checks are `INFRA/GUARD` numerical guards), `s_eff_i`-weighted background pools, cell-vs-cell KDE (`kdefg_max = 0.0`, deleting `kde0`), and regional background scaling `(lam_meso_i / lam_ref) ** r_dens` introduce zero empirical tuning literals.
+- **Full 57-probe sweep (`0` null FPs, `moved_sig = 45/56`, `moved_tgt > 1e-4 = 40/56`, `>= 0.002 = 27/56`, `base_src_sha256` stamped in every probe JSON):**
+  - **22 open `CLIFF/HEURISTIC` constants (unchanged from `v0.6.0`):** `_K_CAND` (`0.1878`, `lo.s5_ari`), `_SURFACE_OFFSET` (`0.1355`, `hi.s4_bg`), `rcell_mid_frac = 0.5` (`0.0374`, `hi.s4_bg`), `sigma_surf_0 = 0.75` (`0.0347`, `hi.s4_bg`), `cent_far_mass_mult = 1.0` (`0.0239`, `hi.s4_bg`), `lepski_k_min = 12` (`0.0179`, `lo.s5_ari` — fell below `0.02` in `v0.7.0`, kept `OPEN` per standing rule because its rule was unchanged), plus the 16 inherited open cliffs from `v0.3.0`.
+  - **3 derived multipliers (`>= 0.02` when perturbed `0.5×/2×`, no empirical literal):** `d_ac_vs_du_mult` (`0.0549`, equidistant Voronoi midpoint), `h_c_mult` (`0.0453`, Steiner half-width), and newly probed `lbg_meso_rdens_exp` (`0.0378`, `hi.s4_bg`, regional background shrinkage exponent matching `log_lam_hat`'s `r_dens`). Total open cliffs: **22** (**25** counting the three derived multipliers).
+  - **Flat/unchanged (`< 0.02`):** `refresh_dom_p` (`0.0182`), `a_np_cap_mult` (`0.0127`, stays delisted), `W_c_mult` (`0.0113`), `_W_PRIOR_SIG` (`0.0059`), `p2_min_mass` (`0.0059`), `q_lep_min_neff` (`0.0040`), `r2_floor` (`0.0012`), `_K_REG_MAX` (`0.0010`), `csr_pfg_min` (`0.0007`), `kde_min_p` (`0.0005`), all 5 quadrature/bisection constants (`<= 0.0005`), `r_env_mult` (`0.0002`), `fden_min`/`refresh_evict_p`/`refresh_prot` (`0.0000`).

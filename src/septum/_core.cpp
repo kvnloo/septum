@@ -619,12 +619,11 @@ refresh_candidates_from_knn(
 }
 
 // 8. Leave-one-out isotropic Gaussian KDE of cell and background posteriors.
-std::tuple<py::array_t<double>, py::array_t<double>, py::array_t<double>> compute_kde_support(
+std::pair<py::array_t<double>, py::array_t<double>> compute_kde_support(
     const ArrI64& nn_arr,
     const ArrF64& d_nn_arr,
     const ArrF64& w_arr,
     const ArrI32& cand_arr,
-    const ArrF64& p0_arr,
     const ArrF64& pfg_arr,
     double h_kde,
     int n_threads
@@ -636,16 +635,13 @@ std::tuple<py::array_t<double>, py::array_t<double>, py::array_t<double>> comput
     const double* d_nn = d_nn_arr.data();
     const double* w = w_arr.data();
     const int32_t* cand = cand_arr.data();
-    const double* p0 = p0_arr.data();
     const double* pfg = pfg_arr.data();
     const int nt = clamp_threads(n_threads);
     (void)nt;
 
     const double inv_2h2 = 0.5 / (h_kde * h_kde);
-    py::array_t<double> kde0_arr(n);
     py::array_t<double> kdefg_arr({n, k_cand});
     py::array_t<double> kdez_arr(n);
-    double* kde0 = kde0_arr.mutable_data();
     double* kdefg = kdefg_arr.mutable_data();
     double* kdez = kdez_arr.mutable_data();
 
@@ -691,14 +687,12 @@ std::tuple<py::array_t<double>, py::array_t<double>, py::array_t<double>> comput
             const int64_t nb = i * kp1;
             for (int64_t s = 0; s < k_cand; ++s) kdefg[cb + s] = 0.0;
             double zsum = 0.0;
-            double k0 = 0.0;
             for (int64_t m = 0; m < kp1; ++m) {
                 const int64_t j = nn[nb + m];
                 if (j == i) continue;
                 const double dd = d_nn[nb + m];
                 const double kw = w[j] * std::exp(-dd * dd * inv_2h2);
                 zsum += kw;
-                k0 += kw * p0[j];
                 const size_t tb = static_cast<size_t>(j) * 3;
                 for (int t = 0; t < k_top; ++t) {
                     const int32_t cj = top_c[tb + t];
@@ -713,11 +707,10 @@ std::tuple<py::array_t<double>, py::array_t<double>, py::array_t<double>> comput
                     }
                 }
             }
-            kde0[i] = k0;
             kdez[i] = zsum;
         }
     }
-    return {kde0_arr, kdefg_arr, kdez_arr};
+    return {kdefg_arr, kdez_arr};
 }
 
 // 9. Compute exact log-affinity matrix (L0[N], Lfg[N, K_cand]) in nats.
@@ -730,7 +723,6 @@ std::pair<py::array_t<double>, py::array_t<double>> compute_log_affinities(
     const ArrI32& cand_arr,
     const ArrF64& ds_arr,
     const ArrF64& pprev_arr,
-    const ArrF64& kde0_arr,
     const ArrF64& kdefg_arr,
     const ArrF64& kdez_arr,
     bool use_kde,
@@ -784,7 +776,6 @@ std::pair<py::array_t<double>, py::array_t<double>> compute_log_affinities(
     const int32_t* cand = cand_arr.data();
     const double* ds = ds_arr.data();
     const double* pprev = pprev_arr.data();
-    const double* kde0 = kde0_arr.data();
     const double* kdefg = kdefg_arr.data();
     const double* kdez = kdez_arr.data();
     const bool* active = active_arr.data();
@@ -838,7 +829,7 @@ std::pair<py::array_t<double>, py::array_t<double>> compute_log_affinities(
 
             const double kz = use_kde ? std::max(kdez[i], kEps) : 1.0;
             const double alp_kde = kde_smooth * kz;
-            double kdefg_max = use_kde ? kde0[i] : 0.0;
+            double kdefg_max = 0.0;
             if (use_kde) {
                 const int64_t cb0 = i * k_cand;
                 for (int64_t s0 = 0; s0 < k_cand; ++s0) {

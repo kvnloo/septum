@@ -375,7 +375,6 @@ def _compute_local_annulus_reach(
 
     np_m = ~pos
     B_raw = np.zeros(n_pr, dtype=np.float64)
-    u_np_c = np.zeros(n_pr, dtype=np.float64)
     has_np = bool(np.any(np_m)) and bool(np.any(pos))
     if has_np:
         if anc_c0 is not None:
@@ -398,10 +397,8 @@ def _compute_local_annulus_reach(
                 keep_a = np.ones(d_ac.shape[0], dtype=np.bool_)
             np_idx = np.nonzero(np_m)[0][keep_a]
             own = own[keep_a]
-            w_kept = w_site_np[keep_a]
         else:
             np_idx = np.nonzero(np_m)[0]
-            w_kept = w_site_np
         a_med = max(float(np.median(A_nuc)), _EPS)
         cap_own = np.maximum(A_nuc[own], a_med)
         if a_site is None:
@@ -410,7 +407,6 @@ def _compute_local_annulus_reach(
             u_np = uid[np_idx]
             a_np = np.minimum(a_site[u_np], cap_own) / mult[u_np]
         B_raw = np.bincount(own, weights=s_eff_i[np_idx] * a_np, minlength=n_pr)
-        u_np_c = np.bincount(own, weights=w_kept, minlength=n_pr)
 
     _cnn_save = None
     if n_pr >= 12:
@@ -635,7 +631,7 @@ def _solve_truncated_steiner_params(
     Anchored cells (h_c > 0) solve the constrained non-negative MLE eta >= 0 matching the median
     shell mean E_{p_1(eta)}[r] = m_1(b0) via _STEINER_BISECT_STEPS bisection steps in dimensionless
     u = eta * b0 in [0, 1] (yielding exact eta == 0 when flat), and set per-cell offset
-    _SURFACE_OFFSET + ln(Z_0(b0) / Z_1(eta)) with exact closed-form Z_0(b0) / (2*pi) = b0 * (R + b0).
+    _SURFACE_OFFSET + ln(Z_0(b0) / Z_1(eta)) with exact closed-form Z_0(b0) / (2*pi) = b0 * (R + 0.5 * W + b0).
     """
     bv = max(float(b0), 1e-4)
     eta0 = 1.0 / bv
@@ -935,6 +931,48 @@ def _half_decay_radius(radii: list[float], vals: list[float]) -> float:
     return max(1.0, radii[-1])
 
 
+
+def _wquant_1d(vals: np.ndarray, weights: np.ndarray, q: float, fallback: float, kmod=None) -> float:
+    if vals.size == 0 or weights.size != vals.size:
+        return fallback
+    w_all = np.ascontiguousarray(weights, dtype=np.float64)
+    _dsum = kmod.deterministic_sum_1d if kmod is not None else (lambda a: float(np.sum(a)))
+    tot = float(_dsum(w_all))
+    if not (math.isfinite(tot) and tot > 1e-12):
+        return fallback
+    qf = min(max(float(q), 0.0), 1.0)
+    if qf <= 0.0:
+        pos = w_all > 0.0
+        return float(np.min(vals[pos])) if np.any(pos) else fallback
+    if float(np.min(w_all)) == float(np.max(w_all)):
+        n_v = vals.size
+        idx = max(0, min(int(math.ceil(qf * n_v)) - 1, n_v - 1))
+        return float(np.partition(vals, idx)[idx])
+    v = vals
+    w = w_all
+    tgt = qf * tot
+    while v.size > 64:
+        piv = float(np.partition(v, v.size // 2)[v.size // 2])
+        lt = v < piv
+        w_lt = float(_dsum(np.ascontiguousarray(w[lt], dtype=np.float64))) if np.any(lt) else 0.0
+        if tgt <= w_lt and np.any(lt):
+            v = v[lt]
+            w = w[lt]
+            continue
+        eq = v == piv
+        w_eq = float(_dsum(np.ascontiguousarray(w[eq], dtype=np.float64)))
+        if tgt <= w_lt + w_eq:
+            return piv
+        gt = v > piv
+        if not np.any(gt):
+            return piv
+        tgt -= (w_lt + w_eq)
+        v = v[gt]
+        w = w[gt]
+    o = np.argsort(v, kind="mergesort")
+    cs = np.cumsum(w[o])
+    return float(v[o[min(int(np.searchsorted(cs, tgt)), o.size - 1)]])
+
 def _estimate_correlation_radius(
     coords: np.ndarray,
     g: np.ndarray,
@@ -943,6 +981,7 @@ def _estimate_correlation_radius(
     s_gene: float,
     n_threads: int,
     k_probe_req: int | None = None,
+    sig_w: np.ndarray | None = None,
 ) -> float:
     """Domain-decoupled, smooth s_gene-blended half-decay correlation radius in R_0 units."""
     n = coords.shape[0]
@@ -977,14 +1016,21 @@ def _estimate_correlation_radius(
     if len(edges) < 3:
         return max(1.0, float(np.median(dq[:, -1])))
 
-    radii = [float(np.median(dq[:, a:b])) for a, b in zip(edges[:-1], edges[1:])]
-    mean_ll = float(np.mean(log_lam_s))
-    var_ll = max(float(np.var(log_lam_s)), _EPS)
-    vq = log_lam_s[q_idx] - mean_ll
-    vals_d = [
-        max(0.0, float(np.mean(vq[:, None] * (log_lam_s[nnq[:, a:b]] - mean_ll))) / var_ll)
-        for a, b in zip(edges[:-1], edges[1:])
-    ]
+    if sig_w is not None and float(np.sum(sig_w[q_idx])) > 1e-6:
+        wq = np.ascontiguousarray(sig_w[q_idx], dtype=np.float64); wq /= float(np.sum(wq))
+        wa = sig_w.astype(np.float64, copy=True); wa /= float(np.sum(wa))
+        radii = [float(np.sum(wq * np.median(dq[:, a:b], axis=1))) for a, b in zip(edges[:-1], edges[1:])]
+        mean_ll = float(np.sum(wa * log_lam_s))
+        var_ll = max(float(np.sum(wa * (log_lam_s - mean_ll) ** 2)), _EPS)
+        vq = log_lam_s[q_idx] - mean_ll
+        vals_d = [max(0.0, float(np.sum(wq[:, None] * vq[:, None] * (log_lam_s[nnq[:, a:b]] - mean_ll)) / max(b - a, 1)) / var_ll) for a, b in zip(edges[:-1], edges[1:])]
+    else:
+        wq = None
+        radii = [float(np.median(dq[:, a:b])) for a, b in zip(edges[:-1], edges[1:])]
+        mean_ll = float(np.mean(log_lam_s))
+        var_ll = max(float(np.var(log_lam_s)), _EPS)
+        vq = log_lam_s[q_idx] - mean_ll
+        vals_d = [max(0.0, float(np.mean(vq[:, None] * (log_lam_s[nnq[:, a:b]] - mean_ll))) / var_ll) for a, b in zip(edges[:-1], edges[1:])]
     r_dens_c = _half_decay_radius(radii, vals_d)
 
     if p_global.shape[0] > 1 and s_gene > 1e-6:
@@ -994,7 +1040,7 @@ def _estimate_correlation_radius(
         gq = g[q_idx]
         wgq = wg[gq]
         vals_g = [
-            max(0.0, float(np.mean((g[nnq[:, a:b]] == gq[:, None]) * wgq[:, None])) - e0)
+            max(0.0, (float(np.sum(wq[:, None] * (g[nnq[:, a:b]] == gq[:, None]) * wgq[:, None]) / max(b - a, 1)) if wq is not None else float(np.mean((g[nnq[:, a:b]] == gq[:, None]) * wgq[:, None]))) - e0)
             for a, b in zip(edges[:-1], edges[1:])
         ]
         r_gene_c = _half_decay_radius(radii, vals_g)
@@ -1673,6 +1719,43 @@ def _segment_single(
     v_excess = max(0.0, v_obs_rob - psi1)
     r_dens = s_space * v_excess / max(v_excess + psi1, _EPS)
     s_signal = float(np.max(s_loc_m)) if n_m > 0 else 0.0
+    _w_sig = np.ascontiguousarray(ws * s_loc_i, dtype=np.float64)
+    _sw_sig = float(kernels.deterministic_sum_1d(_w_sig))
+    if _sw_sig > 1e-12:
+        _r_fac = _wquant_1d(rk_stat_n, _w_sig, 0.5, 1.0, kernels)
+        if _r_fac > 1e-9 and abs(_r_fac - 1.0) > 1e-9:
+            _inv_f = 1.0 / _r_fac
+            r0 *= _r_fac
+            r0_diag = _clamp_overflow((r0 * post_scale_xy) * pre_scale_xy)
+            xn *= _inv_f
+            yn *= _inv_f
+            pts2_n = np.ascontiguousarray(pts2_n * _inv_f, dtype=np.float64)
+            d2_n = np.ascontiguousarray(d2_n * _inv_f, dtype=np.float64)
+            rk_stat_n = np.ascontiguousarray(rk_stat_n * _inv_f, dtype=np.float64)
+            lam_meso_i = np.ascontiguousarray(lam_meso_i * (_r_fac * _r_fac), dtype=np.float64)
+            if n_pr > 0:
+                mx2 *= _inv_f
+                my2 *= _inv_f
+                r_nuc_2d = max(float(np.median(np.hypot(xn[pr_pos2] - mx2[inv_p2], yn[pr_pos2] - my2[inv_p2]))), 0.5)
+                r2_pt2 = (xn[pr_pos2] - mx2[inv_p2]) ** 2 + (yn[pr_pos2] - my2[inv_p2]) ** 2
+                r2_c = np.bincount(inv_p2, weights=ws[pr_pos2] * r2_pt2, minlength=n_pr) / np.maximum(w_pr_2d, _EPS)
+                r_outer_pr = np.sqrt(2.0 * np.maximum(r2_c, 0.25))
+            if has_dup_xy:
+                lam2 = np.ascontiguousarray(lam2 * (_r_fac * _r_fac), dtype=np.float64)
+                log_lam2_s = np.ascontiguousarray(log_lam2_s + 2.0 * math.log(_r_fac), dtype=np.float64)
+            else:
+                lam2, log_lam2_s = kernels.compute_density_and_smooth(d2_n, nn2, ws, k_d, 1.0, nt)
+        _area_all = ws / np.maximum(lam2, _EPS)
+        _ac_sig = _wquant_1d(_area_all, _w_sig, _AREA_PCT / 100.0, float(np.percentile(_area_all, _AREA_PCT)), kernels)
+        area_capped = np.ascontiguousarray(np.minimum(_area_all, _ac_sig), dtype=np.float64)
+        lam_ref = _sw_sig / max(float(kernels.deterministic_sum_1d(np.ascontiguousarray(s_loc_i * area_capped, dtype=np.float64))), _EPS)
+        _lr2 = 2.0 * np.log(np.maximum(rk_stat_n, 1e-6))
+        _ml = _wquant_1d(_lr2, _w_sig, 0.5, 0.0, kernels)
+        _md = _wquant_1d(np.abs(_lr2 - _ml), _w_sig, 0.5, 0.0, kernels)
+        v_obs_rob = (_MAD_TO_STD * _md) ** 2
+        v_excess = max(0.0, v_obs_rob - psi1)
+        r_dens = s_space * v_excess / max(v_excess + psi1, _EPS)
+        p_global = np.bincount(gs, weights=_w_sig, minlength=n_genes).astype(np.float64) / max(_sw_sig, _EPS)
 
     # Prior concordance kappa_prior: strictly local per-nucleus signal + local k=_K_ANC Kish-weighted DM gene concordance
     # (no dataset-pooled sqrt(n_ok) annulus test, so per-nucleus acceptance is invariant to N at constant density).
@@ -1774,7 +1857,7 @@ def _segment_single(
         d_m, nn_m = cKDTree(coords).query(coords, k=k_g + 1, workers=nt)
         d_m = np.ascontiguousarray(d_m, dtype=np.float64)
         nn_m = np.ascontiguousarray(nn_m, dtype=np.int64)
-        h_kde = max(float(np.median(d_m[:, k_d])), 1e-6)
+        h_kde = max(_wquant_1d(d_m[:, k_d], _w_sig, 0.5, float(np.median(d_m[:, k_d])), kernels), 1e-6)
         _, log_lam_s = kernels.compute_density_and_smooth(d_m, nn_m, ws, k_d, h_kde, nt)
         d2_kd_pre = d2_n[:, k_d].copy() if n_pr > 0 else None
         del d2_n, nn2
@@ -1789,7 +1872,7 @@ def _segment_single(
     lam_bg_0 = max(lam_ref * math.exp(-math.sqrt(max(v_obs_rob, 0.0))), _EPS)
     lam_bg_loc = lam_bg_0
     lam_bg = max(pi_0 * lam_ref, _EPS)
-    log_lam_med = float(np.median(np.log(np.maximum(lam2, _EPS))))
+    log_lam_med = _wquant_1d(np.log(np.maximum(lam2, _EPS)), _w_sig, 0.5, float(np.median(np.log(np.maximum(lam2, _EPS)))), kernels)
 
     if n_pr > 0:
         pos = prior_c > 0
@@ -1813,7 +1896,7 @@ def _segment_single(
         d_nuc_scale = 0.0
 
     # Smooth continuous scale blending (no kappa_prior cliff)
-    h_mode_sf = _estimate_correlation_radius(coords, gs, p_global, log_lam_s, s_gene, nt, k_probe_req=int(round(2.0 * m_cell_est)))
+    h_mode_sf = _estimate_correlation_radius(coords, gs, p_global, log_lam_s, s_gene, nt, k_probe_req=int(round(2.0 * m_cell_est)), sig_w=s_loc_i)
     if n_pr > 0:
         h_mode_pr = max(1.5 * r_nuc_med, 1.5 * h_kde)
         h_mode = kappa_prior * h_mode_pr + (1.0 - kappa_prior) * h_mode_sf
@@ -2039,6 +2122,13 @@ def _segment_single(
     damp = 1.0
     n_osc = 0
     prev_flip = 1.0
+    _s_eff_all1 = bool(np.min(s_eff_i) > 1.0 - 1e-9)
+    if not _s_eff_all1:
+        _ws_bg_pre = np.ascontiguousarray(ws * s_eff_i, dtype=np.float64)
+        _wt_bg_pre = float(kernels.deterministic_sum_1d(_ws_bg_pre))
+        _ac_bg_pre = np.ascontiguousarray(area_capped * s_eff_i, dtype=np.float64)
+    else:
+        _ws_bg_pre = ws; _wt_bg_pre = w_tot; _ac_bg_pre = area_capped
     for it in range(_MAX_OUTER):
         n_outer_done = it + 1
 
@@ -2071,9 +2161,13 @@ def _segment_single(
 
         if it >= 1:
             g_nuc, g_cyto, g_bg, area_bg = kernels.accumulate_gene_pools(gs, ws, prior_c, P0, area_capped, n_genes)
+            _wt_bg = w_tot
+            if (not _s_eff_all1) and _wt_bg_pre > 1e-6:
+                _, _, g_bg, area_bg = kernels.accumulate_gene_pools(gs, _ws_bg_pre, prior_c, P0, _ac_bg_pre, n_genes)
+                _wt_bg = _wt_bg_pre
             w_bg = float(kernels.deterministic_sum_1d(g_bg))
-            pi_0 = 0.5 * pi_0 + 0.5 * float(np.clip((w_bg + 1.0) / (w_tot + 2.0), 1e-3, 0.999))
-            w_reg_bg = _W_REG_BG * w_tot
+            pi_0 = 0.5 * pi_0 + 0.5 * float(np.clip((w_bg + 1.0) / (_wt_bg + 2.0), 1e-3, 0.999))
+            w_reg_bg = _W_REG_BG * _wt_bg
             lam_bg_mle = (w_bg + w_reg_bg) / max(area_bg + w_reg_bg / lam_bg_0, _EPS)
             lam_bg_loc = max(0.5 * lam_bg_loc + 0.5 * lam_bg_mle, _EPS)
             lam_bg = max(math.sqrt(max(pi_0 * lam_ref, _EPS) * max(lam_bg_loc / math.e, _EPS)), _EPS)
@@ -2121,8 +2215,6 @@ def _segment_single(
                     _Wt = _repool_type_aware_reach(_raw_ab[0], _raw_ab[1], _raw_ab[2], nt, q_type[:n_pr], _raw_ab[3], kernels)
                     surf_w_c[:n_pr] = _Wt
                     annulus_W_med = float(np.median(_Wt)) * float(r0_diag)
-                    _raw_ab.clear()
-
             cell_z_n, cell_z_c = _update_cell_gene_norms(
                 X_cg, m_nuc_c, m_cyto_c, q_type, phi_type, m_nuc_g, m_cyto_g, alpha_within, active
             )
@@ -2133,14 +2225,17 @@ def _segment_single(
             X_cg = sp.csr_matrix((n_cells, n_genes), dtype=np.float64)
             cell_z_n = np.ones(n_cells, dtype=np.float64)
             cell_z_c = np.ones(n_cells, dtype=np.float64)
+        if it == 0:
+            _raw_ab.clear()
 
         use_kde = it >= 1
         if use_kde:
-            kde_0, kde_fg, kde_z = kernels.compute_kde_support(nn_m, d_m, ws, cand, P0, Pfg, h_kde, nt)
+            kde_fg, kde_z = kernels.compute_kde_support(nn_m, d_m, ws, cand, Pfg, h_kde, nt)
         else:
-            kde_0, kde_fg, kde_z = empty_1d, empty_2d, empty_1d
+            kde_fg, kde_z = empty_2d, empty_1d
 
-        lam_bg_i = np.ascontiguousarray(np.maximum(lam_bg, (1.0 - s_eff_i) * lam_meso_i), dtype=np.float64)
+        _llb = lam_bg * (np.maximum(lam_meso_i, _EPS) / max(lam_ref, _EPS)) ** r_dens
+        lam_bg_i = np.ascontiguousarray(np.maximum(_llb, (1.0 - s_eff_i) * lam_meso_i), dtype=np.float64)
         if use_gene:
             pi_m = np.where(active, cell_mass, 0.0) @ q_type
             pi_m_s = float(np.sum(pi_m))
@@ -2159,7 +2254,7 @@ def _segment_single(
             beta_g_vec = np.zeros(n_genes, dtype=np.float64)
         L0, Lfg = kernels.compute_log_affinities(
             coords, gs, ws, prior_c, lam2, cand, d_surf, Pfg,
-            kde_0, kde_fg, kde_z, use_kde, active,
+            kde_fg, kde_z, use_kde, active,
             mu_pos, prec_pos, logdet_pos, logdet_ref,
             indptr, indices, data, m_nuc_c, m_cyto_c, cell_z_n, cell_z_c,
             q_type, phi_type, m_nuc_g, m_cyto_g, p_bg,

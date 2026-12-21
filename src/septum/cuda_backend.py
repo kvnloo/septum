@@ -93,7 +93,7 @@ class CudaKernels:
 
         return t_P0.cpu().numpy(), t_Pfg.cpu().numpy(), t_v.cpu().numpy(), n_it
 
-    def compute_kde_support(self, nn, d_nn, w, cand, p0, pfg, h_kde: float, n_threads: int = 1):
+    def compute_kde_support(self, nn, d_nn, w, cand, pfg, h_kde: float, n_threads: int = 1):
         _ = n_threads
         torch = self._torch
         dev = self._dev
@@ -105,7 +105,6 @@ class CudaKernels:
         t_dnn = torch.from_numpy(np.ascontiguousarray(d_nn, dtype=np.float64)).to(dev)
         t_w = torch.from_numpy(np.ascontiguousarray(w, dtype=np.float64)).to(dev)
         t_cand = torch.from_numpy(np.ascontiguousarray(cand, dtype=np.int64)).to(dev)
-        t_p0 = torch.from_numpy(np.ascontiguousarray(p0, dtype=np.float64)).to(dev)
         t_pfg = torch.from_numpy(np.ascontiguousarray(pfg, dtype=np.float64)).to(dev)
 
         masked = torch.where(t_cand > 0, t_pfg, torch.full_like(t_pfg, -1.0))
@@ -117,7 +116,6 @@ class CudaKernels:
         not_self = t_nn != rows
         kw = torch.where(not_self, t_w[t_nn] * torch.exp(-t_dnn * t_dnn * inv_2h2), torch.zeros_like(t_dnn))
         kde_z = kw.sum(dim=1)
-        kde_0 = (kw * t_p0[t_nn]).sum(dim=1)
 
         # Accumulate per neighbor rank to keep peak VRAM small: O(N * K_cand)
         kde_fg = torch.zeros((n, k_cand), dtype=torch.float64, device=dev)
@@ -134,11 +132,11 @@ class CudaKernels:
                 hit = (t_cand == cj.unsqueeze(1)) & valid.unsqueeze(1)
                 kde_fg += hit.to(torch.float64) * (kwm * pj).unsqueeze(1)
 
-        return kde_0.cpu().numpy(), kde_fg.cpu().numpy(), kde_z.cpu().numpy()
+        return kde_fg.cpu().numpy(), kde_z.cpu().numpy()
 
     def compute_log_affinities(
         self, coords, g, w, prior, lam, cand, ds, pprev,
-        kde0, kdefg, kdez, use_kde: bool, active,
+        kdefg, kdez, use_kde: bool, active,
         mu, prec, logdet, logdet_ref: float,
         indptr, indices, data, cell_mn, cell_mc, cell_zn, cell_zc,
         qtype, phitype, mnuc_g, mcyto_g, pbg,
@@ -196,10 +194,9 @@ class CudaKernels:
             term_spatial = term_mah
 
         if use_kde:
-            t_k0 = torch.from_numpy(np.ascontiguousarray(kde0, dtype=np.float64)).to(dev)
             t_kf = torch.from_numpy(np.ascontiguousarray(kdefg, dtype=np.float64)).to(dev)
             t_kz = torch.clamp(torch.from_numpy(np.ascontiguousarray(kdez, dtype=np.float64)).to(dev), min=eps)
-            t_kmax = torch.maximum(torch.where(valid, t_kf, torch.zeros_like(t_kf)).max(dim=1, keepdim=True).values, t_k0.unsqueeze(1))
+            t_kmax = torch.where(valid, t_kf, torch.zeros_like(t_kf)).max(dim=1, keepdim=True).values
             t_alp = (kde_smooth * t_kz).unsqueeze(1)
             term_kde = torch.log((t_kf + t_alp) / (t_kmax + t_alp))
         else:
