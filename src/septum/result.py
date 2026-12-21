@@ -211,8 +211,16 @@ class SegmentationResult:
             else:
                 spatial = np.column_stack([cx, cy])
         else:
-            cols = ["cell_id", "x_centroid", "y_centroid", "z_centroid", "total_counts", "mean_posterior"] if z is not None else ["cell_id", "x_centroid", "y_centroid", "total_counts", "mean_posterior"]
-            obs = pd.DataFrame(index=pd.Index([], dtype=str), columns=cols)
+            obs_data: dict[str, Any] = {
+                "cell_id": np.empty(0, dtype=np.int64),
+                "x_centroid": np.empty(0, dtype=np.float64),
+                "y_centroid": np.empty(0, dtype=np.float64),
+            }
+            if z is not None:
+                obs_data["z_centroid"] = np.empty(0, dtype=np.float64)
+            obs_data["total_counts"] = np.empty(0, dtype=np.float64)
+            obs_data["mean_posterior"] = np.empty(0, dtype=np.float64)
+            obs = pd.DataFrame(obs_data, index=pd.Index([], dtype=str))
             spatial = np.zeros((0, 3 if z is not None else 2), dtype=np.float64)
         var = pd.DataFrame(index=pd.Index([str(g) for g in gnames], name="gene"))
         adata = ad.AnnData(X=X, obs=obs, var=var)
