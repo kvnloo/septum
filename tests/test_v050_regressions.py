@@ -68,7 +68,7 @@ def test_v050_truncated_steiner_quadrature_and_chunk_parity() -> None:
     hb = rng.uniform(0.1, 1.0, n_big)
     eb, ob = _S._solve_truncated_steiner_params(Rb, 1.2, Wb, hb)
     lz_all, _ = _S._truncated_steiner_moments(Rb, Wb, hb, float(eb[0]))
-    lz0 = np.log(1.2 * (Rb + 1.2))
+    lz0 = np.log(1.2 * (Rb + 0.5 * Wb + 1.2))
     assert np.all(eb == eb[0])
     assert float(np.max(np.abs(ob - (_S._SURFACE_OFFSET + (lz0 - lz_all))))) == 0.0
 

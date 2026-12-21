@@ -7,6 +7,7 @@ coupling, and a Marchenko-Pastur hierarchical Empirical-Bayes Dirichlet-
 Multinomial gene model with regularized nuclear/cytoplasmic compartment shifts.
 """
 from __future__ import annotations
+from typing import Any
 
 from concurrent.futures import ThreadPoolExecutor
 import math
@@ -336,6 +337,7 @@ def _compute_local_annulus_reach(
     d_kd_pre: np.ndarray | None = None,
     anc_c0: np.ndarray | None = None,
     unanc_xy: np.ndarray | None = None,
+    raw_out: list | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Local area-conserving disk-annulus reach (W_c, g_loc) in normalized coordinates."""
     if n_pr <= 0 or pts2_n.shape[0] <= 1:
@@ -349,10 +351,10 @@ def _compute_local_annulus_reach(
     uid_s = np.cumsum(diff) - 1
     uid = np.empty(n, dtype=np.int64); uid[ord_e] = uid_s
     u_n = int(uid_s[-1]) + 1
-    mult = np.bincount(uid, minlength=u_n).astype(np.float64)
-    ux = xs[diff]; uy = ys[diff]
     if u_n <= 1:
         return np.zeros(n_pr, dtype=np.float64), np.zeros(n_pr, dtype=np.float64)
+    mult = np.bincount(uid, minlength=u_n).astype(np.float64)
+    ux = xs[diff]; uy = ys[diff]
 
     kk = min(max(int(k_d), 1), u_n - 1)
     if d_kd_pre is not None and u_n == n:
@@ -365,7 +367,7 @@ def _compute_local_annulus_reach(
 
     pos = prior_c > 0
     inv_p = (prior_c[pos] - 1).astype(np.int64)
-    A_nuc = np.bincount(inv_p, weights=a_tx[pos], minlength=n_pr)
+    A_nuc = np.bincount(inv_p, weights=a_tx[pos], minlength=n_pr).astype(np.float64)
     un_key = inv_p * (u_n + 1) + uid[pos]
     _, un_idx = np.unique(un_key, return_index=True)
     U_nuc = np.bincount(inv_p[un_idx], minlength=n_pr).astype(np.float64)
@@ -373,6 +375,7 @@ def _compute_local_annulus_reach(
 
     np_m = ~pos
     B_raw = np.zeros(n_pr, dtype=np.float64)
+    u_np_c = np.zeros(n_pr, dtype=np.float64)
     has_np = bool(np.any(np_m)) and bool(np.any(pos))
     if has_np:
         if anc_c0 is not None:
@@ -380,74 +383,203 @@ def _compute_local_annulus_reach(
         else:
             _, ix_a = cKDTree(pts2_n[pos]).query(pts2_n[np_m], k=1, workers=nt)
             own = inv_p[ix_a]
-        # Site-level cap: a single unique non-nuclear site cannot claim more area than its owning nucleus;
-        # dividing by multiplicity after capping preserves exact invariance under exact (d == 0) duplication.
+        w_site_np = s_eff_i[np_m] if a_site is None else (s_eff_i[np_m] / mult[uid[np_m]])
         if unanc_xy is not None and unanc_xy.shape[0] > 0:
             cen2 = np.column_stack([mx2, my2])
-            d_u, _ = cKDTree(unanc_xy).query(pts2_n[np_m], k=1, workers=nt)
+            d_u, i_u = cKDTree(unanc_xy).query(pts2_n[np_m], k=1, workers=nt)
             d_ac = np.linalg.norm(pts2_n[np_m] - cen2[own], axis=1)
-            keep_a = d_ac <= d_u
+            closer_u = d_u < d_ac
+            cnt_u = np.bincount(i_u[closer_u], weights=w_site_np[closer_u], minlength=unanc_xy.shape[0])
+            ok_u = cnt_u >= float(max(kk, float(np.median(U_nuc))))
+            if np.any(ok_u):
+                d_u, _ = cKDTree(unanc_xy[ok_u]).query(pts2_n[np_m], k=1, workers=nt)
+                keep_a = d_ac <= d_u
+            else:
+                keep_a = np.ones(d_ac.shape[0], dtype=np.bool_)
             np_idx = np.nonzero(np_m)[0][keep_a]
             own = own[keep_a]
+            w_kept = w_site_np[keep_a]
         else:
             np_idx = np.nonzero(np_m)[0]
+            w_kept = w_site_np
+        a_med = max(float(np.median(A_nuc)), _EPS)
+        cap_own = np.maximum(A_nuc[own], a_med)
         if a_site is None:
-            a_np = np.minimum(a_tx[np_idx], np.maximum(A_nuc[own], _EPS))
+            a_np = np.minimum(a_tx[np_idx], cap_own)
         else:
             u_np = uid[np_idx]
-            a_np = np.minimum(a_site[u_np], np.maximum(A_nuc[own], _EPS)) / mult[u_np]
+            a_np = np.minimum(a_site[u_np], cap_own) / mult[u_np]
         B_raw = np.bincount(own, weights=s_eff_i[np_idx] * a_np, minlength=n_pr)
+        u_np_c = np.bincount(own, weights=w_kept, minlength=n_pr)
 
+    _cnn_save = None
     if n_pr >= 12:
         k_lim = min(n_pr, _K_REG_MAX)
         _, cnn = cKDTree(np.column_stack([mx2, my2])).query(np.column_stack([mx2, my2]), k=k_lim, workers=nt)
+        if raw_out is not None:
+            _cnn_save = np.ascontiguousarray(cnn, dtype=np.int64)
         scales: list[int] = []
         ks = 12
         while ks <= k_lim:
             scales.append(ks)
             ks *= 2
-        if scales[-1] < k_lim and 2 * k_lim >= 3 * scales[-1]:
+        if scales and 2 * k_lim >= 3 * scales[-1] and k_lim > scales[-1]:
             scales.append(k_lim)
         sd_log = math.sqrt(float(polygamma(1, max(kk, 1)))) * math.sqrt(0.5 * math.pi)
         z_lep = math.sqrt(2.0 * math.log(float(max(len(scales) * len(scales), 2))))
         lA = np.log(np.maximum(A_nuc, _EPS))
         lB = np.log(np.maximum(B_raw, _EPS))
         lG = np.log(np.maximum(g_raw, _EPS))
+        b_pos = B_raw > 0.0
+        def _med_b(cols: np.ndarray) -> np.ndarray:
+            msk = b_pos[cols]
+            out = lB.copy()
+            any_ok = np.any(msk, axis=1)
+            if np.any(any_ok):
+                c_ok = cols[any_ok]
+                out[any_ok] = np.nanmedian(np.where(msk[any_ok], lB[c_ok], np.nan), axis=1)
+            return out
         k0 = scales[0]
         cur_A = np.median(lA[cnn[:, :k0]], axis=1)
-        cur_B = np.median(lB[cnn[:, :k0]], axis=1)
+        cur_B = _med_b(cnn[:, :k0])
         cur_G = np.median(lG[cnn[:, :k0]], axis=1)
         alive = np.ones(n_pr, dtype=np.bool_)
         hist_A = [cur_A]; hist_B = [cur_B]
         for si in range(len(scales) - 1):
-            ka, kb = scales[si], scales[si + 1]
+            ka = scales[si]; kb = scales[si + 1]
             ann_A = np.median(lA[cnn[:, ka:kb]], axis=1)
-            ann_B = np.median(lB[cnn[:, ka:kb]], axis=1)
+            ann_B = _med_b(cnn[:, ka:kb])
             se_ann = sd_log / math.sqrt(float(kb - ka))
-            jump = np.zeros(n_pr, dtype=np.bool_)
             for sj in range(si + 1):
                 se_d = math.sqrt((sd_log * sd_log) / float(scales[sj]) + se_ann * se_ann)
-                jump |= (np.abs(ann_A - hist_A[sj]) > z_lep * se_d) | (np.abs(ann_B - hist_B[sj]) > z_lep * se_d)
-            alive &= ~jump
+                alive &= (np.abs(ann_A - hist_A[sj]) <= z_lep * se_d) & (np.abs(ann_B - hist_B[sj]) <= z_lep * se_d)
             if not np.any(alive):
                 break
             nxt_A = np.median(lA[cnn[:, :kb]], axis=1)
-            nxt_B = np.median(lB[cnn[:, :kb]], axis=1)
+            nxt_B = _med_b(cnn[:, :kb])
             cur_A = np.where(alive, nxt_A, cur_A)
             cur_B = np.where(alive, nxt_B, cur_B)
             cur_G = np.where(alive, np.median(lG[cnn[:, :kb]], axis=1), cur_G)
             hist_A.append(nxt_A); hist_B.append(nxt_B)
         A_loc = np.exp(cur_A)
-        B_loc = np.where(B_raw > 0.0, np.exp(cur_B), 0.0) if has_np else np.zeros(n_pr, dtype=np.float64)
         g_loc = np.exp(cur_G)
+        B_loc = np.where(b_pos, np.exp(cur_B), 0.0)
     else:
         A_loc = A_nuc.copy()
         B_loc = B_raw.copy()
         g_loc = g_raw.copy()
 
+    if raw_out is not None and has_np:
+        raw_out.extend([A_nuc, B_raw, int(kk), _cnn_save])
     R_loc = np.sqrt(np.maximum(A_loc, _EPS))
     W_c = np.sqrt(R_loc * R_loc + np.maximum(B_loc, 0.0)) - R_loc if has_np else np.zeros(n_pr, dtype=np.float64)
     return W_c, g_loc
+
+
+
+def _row_wmedian(vals: np.ndarray, wts: np.ndarray, fallback: np.ndarray) -> np.ndarray:
+    """Exact vectorized lower-weighted median per row with zero-weight fallback."""
+    ord_i = np.argsort(vals, axis=1)
+    vs = np.take_along_axis(vals, ord_i, axis=1)
+    ws = np.take_along_axis(wts, ord_i, axis=1)
+    cs = np.cumsum(ws, axis=1)
+    tot = cs[:, -1]
+    out = fallback.copy()
+    ok = tot > _EPS
+    if np.any(ok):
+        hit = np.argmax(cs[ok] >= 0.5 * tot[ok, None], axis=1)
+        out[ok] = vs[ok, hit]
+    return out
+
+
+def _weighted_lepski_chunk(
+    lA: np.ndarray,
+    lB: np.ndarray,
+    b_pos: np.ndarray,
+    cnn_c: np.ndarray,
+    W_c: np.ndarray,
+    lA_i: np.ndarray,
+    lB_i: np.ndarray,
+    scales: list[int],
+    sd_log: float,
+    z_lep: float,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Chunked dyadic Lepski weighted log-median for (A_nuc, B_raw) with Kish n_eff."""
+    m = cnn_c.shape[0]
+    def _ws(slc: slice) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+        cols = cnn_c[:, slc]
+        wA = W_c[:, slc]
+        wB = np.where(b_pos[cols], wA, 0.0)
+        mA = _row_wmedian(lA[cols], wA, lA_i)
+        mB = _row_wmedian(lB[cols], wB, lB_i)
+        nA = np.maximum(np.sum(wA, axis=1) ** 2 / np.maximum(np.sum(wA * wA, axis=1), _EPS), 1.0)
+        nB = np.maximum(np.sum(wB, axis=1) ** 2 / np.maximum(np.sum(wB * wB, axis=1), _EPS), 1.0)
+        return mA, mB, nA, nB
+    k0 = scales[0]
+    cA, cB, cnA, cnB = _ws(slice(0, k0))
+    alive = np.ones(m, dtype=np.bool_)
+    hA = [(cA, cnA)]; hB = [(cB, cnB)]
+    for si in range(len(scales) - 1):
+        ka, kb = scales[si], scales[si + 1]
+        aA, aB, anA, anB = _ws(slice(ka, kb))
+        for sj in range(si + 1):
+            pA, pnA = hA[sj]; pB, pnB = hB[sj]
+            alive &= (np.abs(aA - pA) <= z_lep * sd_log * np.sqrt(1.0 / pnA + 1.0 / anA))
+            alive &= (np.abs(aB - pB) <= z_lep * sd_log * np.sqrt(1.0 / pnB + 1.0 / anB))
+        if not np.any(alive):
+            break
+        nA, nB, nnA, nnB = _ws(slice(0, kb))
+        cA = np.where(alive, nA, cA)
+        cB = np.where(alive, nB, cB)
+        cnB = np.where(alive, nnB, cnB)
+        hA.append((nA, nnA)); hB.append((nB, nnB))
+    return cA, cB, cnB
+
+
+def _repool_type_aware_reach(
+    A_nuc: np.ndarray,
+    B_raw: np.ndarray,
+    kk: int,
+    nt: int,
+    q_pr: np.ndarray,
+    cnn: np.ndarray,
+    kernels: Any = None,
+) -> np.ndarray:
+    """Cell-type-aware Lepski pooling of fixed upfront (A_nuc, B_raw) vs spatial pool via C++ OpenMP."""
+    n_pr = int(A_nuc.shape[0])
+    k_lim = int(cnn.shape[1])
+    scales: list[int] = []
+    ks = 12
+    while ks <= k_lim:
+        scales.append(ks); ks *= 2
+    if scales and 2 * k_lim >= 3 * scales[-1] and k_lim > scales[-1]:
+        scales.append(k_lim)
+    sd_log = math.sqrt(float(polygamma(1, max(kk, 1)))) * math.sqrt(0.5 * math.pi)
+    z_lep = math.sqrt(2.0 * math.log(float(max(len(scales) * len(scales), 2))))
+    z_t = math.sqrt(2.0 * math.log(float(max(n_pr, 2))))
+    lA = np.ascontiguousarray(np.log(np.maximum(A_nuc, _EPS)), dtype=np.float64)
+    lB = np.ascontiguousarray(np.log(np.maximum(B_raw, _EPS)), dtype=np.float64)
+    b_pos = np.ascontiguousarray(B_raw > 0.0, dtype=np.uint8)
+    Qn = np.ascontiguousarray(q_pr / np.maximum(np.linalg.norm(q_pr, axis=1, keepdims=True), _EPS), dtype=np.float64)
+    if kernels is not None and hasattr(kernels, "repool_type_aware_reach"):
+        sc_arr = np.asarray(scales, dtype=np.int64)
+        return kernels.repool_type_aware_reach(lA, lB, b_pos, cnn, Qn, sc_arr, sd_log, z_lep, z_t, _EPS, int(nt))
+    # Pure-NumPy reference fallback (exact parity with C++ kernel)
+    b_bool = b_pos.astype(np.bool_)
+    out_W = np.zeros(n_pr, dtype=np.float64)
+    for s0 in range(0, n_pr, 2048):
+        e0 = min(s0 + 2048, n_pr)
+        cnn_c = cnn[s0:e0]; lAi = lA[s0:e0]; lBi = lB[s0:e0]
+        W_sp = np.ones((e0 - s0, k_lim), dtype=np.float64)
+        W_ty = np.clip(np.einsum("ik,ijk->ij", Qn[s0:e0], Qn[cnn_c]), 0.0, 1.0)
+        sA, sB, snB = _weighted_lepski_chunk(lA, lB, b_bool, cnn_c, W_sp, lAi, lBi, scales, sd_log, z_lep)
+        tA, tB, tnB = _weighted_lepski_chunk(lA, lB, b_bool, cnn_c, W_ty, lAi, lBi, scales, sd_log, z_lep)
+        vB = sd_log * sd_log * (1.0 / tnB + 1.0 / snB)
+        wt = np.where((tnB >= 12.0) & (np.abs(tB - sB) > z_t * np.sqrt(vB)), 1.0, 0.0)
+        cA = (1.0 - wt) * sA + wt * tA; cB = (1.0 - wt) * sB + wt * tB
+        Rl = np.sqrt(np.maximum(np.exp(cA), _EPS))
+        out_W[s0:e0] = np.sqrt(Rl * Rl + np.where(b_bool[s0:e0], np.exp(cB), 0.0)) - Rl
+    return out_W
 
 
 def _truncated_steiner_moments(
@@ -538,7 +670,7 @@ def _solve_truncated_steiner_params(
         idx = act[start:start + _STEINER_CHUNK]
         Ra = R_c[idx]
         lz1, _ = _truncated_steiner_moments(Ra, W_c[idx], h_c[idx], eta)
-        lz0 = np.log(np.maximum(bv * (Ra + bv), 1e-300))
+        lz0 = np.log(np.maximum(bv * (Ra + 0.5 * W_c[idx] + bv), 1e-300))
         off_c[idx] = _SURFACE_OFFSET + (lz0 - lz1)
     return eta_c, off_c
 
@@ -1868,16 +2000,20 @@ def _segment_single(
     annulus_g_med = 0.0
     surf_w_c = np.zeros(n_cells, dtype=np.float64)
     surf_tau_c = np.zeros(n_cells, dtype=np.float64)
+    _raw_ab: list = []
+    _g_med_ok = False
     if n_pr > 0 and kappa_prior > 1e-6:
         W_pr, g_loc = _compute_local_annulus_reach(
             pts2_use, prior_c, s_eff_i, mx2, my2, k_d, n_pr, nt,
             d_kd_pre=d2_kd_pre, anc_c0=anc_c0_save,
             unanc_xy=(pts2_use[pk_seeds] if pk_seeds.size > 0 else None),
+            raw_out=_raw_ab,
         )
         annulus_W_med = float(np.median(W_pr)) * float(r0_diag)
         g_med = float(np.median(g_loc))
         annulus_g_med = g_med * float(r0_diag)
         if g_med > 0.0:
+            _g_med_ok = True
             surf_w_c[:n_pr] = W_pr
             surf_tau_c[:n_pr] = np.maximum(g_loc * math.sqrt(0.5 * math.pi), 1e-4)
     sigma_surf_init = float(sigma_surf_0)
@@ -1981,6 +2117,12 @@ def _segment_single(
                 q_type, phi_type, alpha_within, k_types = _fit_cell_type_hierarchy(
                     X_cg, cell_mass, active, p_global, alpha_knn, s_gene
                 )
+                if it == 0 and k_types > 1 and n_pr >= 12 and _g_med_ok and len(_raw_ab) == 4 and _raw_ab[3] is not None:
+                    _Wt = _repool_type_aware_reach(_raw_ab[0], _raw_ab[1], _raw_ab[2], nt, q_type[:n_pr], _raw_ab[3], kernels)
+                    surf_w_c[:n_pr] = _Wt
+                    annulus_W_med = float(np.median(_Wt)) * float(r0_diag)
+                    _raw_ab.clear()
+
             cell_z_n, cell_z_c = _update_cell_gene_norms(
                 X_cg, m_nuc_c, m_cyto_c, q_type, phi_type, m_nuc_g, m_cyto_g, alpha_within, active
             )

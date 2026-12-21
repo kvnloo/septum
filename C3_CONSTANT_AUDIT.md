@@ -1,4 +1,4 @@
-# SEPTUM C3 Constant-Cliff Audit (v0.5.0)
+# SEPTUM C3 Constant-Cliff Audit (v0.6.0)
 
 **Audited `src/` commit:** `6eed3928ec024fe57a11be962e92dfd4e28a88c3` (version `0.3.1` patch on `src/septum/solver.py` on top of `46da1ac`; deleted global paired-annulus literals `1.5`, `>= 3`, `>= 4`; reused `_K_ANC = 64` as the local prior DM neighbor count `_K_ANC_DM`, tracked below as a separate open `CLIFF/HEURISTIC` row -> **18** open rows; compiled C++20/OpenMP + reference + CUDA FP64 backends).
 
@@ -177,3 +177,39 @@ Version `0.5.0` ships directly over `0.3.1` (`0.4.0` was held off PyPI). It dele
 - `_GL_ORDER = 32` (exact Legendre-Gauss nodes/weights from `numpy.polynomial.legendre.leggauss`; 16/32/64-pt give `0.0000` shift on all 11 targets), `_STEINER_LEFT_H = 24.0`, `_STEINER_RIGHT_H = 36.0`, `_STEINER_EXP_CUT = 40.0`, `_STEINER_BISECT_STEPS = 32` (all `0.0000` shift).
 - `_STEINER_CHUNK = 8192` (`INFRA/TILE`: row-wise memory chunk capping temporary quadrature arrays to `~6 MB`; bit-exact vs. unchunked).
 - **Implicit structural comparators & reused roles (not counted as tunable scalar constants, tracked for follow-on sweep):** `d_ac <= d_u` is the exact equidistant `1:1` midpoint comparison between a nucleus centroid and the nearest unanchored peak (artificially introducing a scalar `d_ac <= k * d_u` at `0.5x / 2x` moves synthetic `M2` `W_med` from `1.555` to `0.000` / `2.22`). `_K_DENS` is reused as the neighbor count in overlap-weighted axial scaling `w_z` (already counted once above as an open cliff), and the Dirichlet-Multinomial concentration in `_compute_gene_reliability` is queued for full multi-fixture sweep in `v0.6.0`.
+
+## v0.6.0 Perturbation Audit (55 probes, 27 entries, `src_sha256 = cb92c9ff`)
+
+- **Scope:** `55` isolated subprocess probes (`27` entries × `0.5× / 2×` + `base`) over `11` accuracy/calibration targets (`d1_f1`, `d2_f1`, `d2_sf`, `drop50_l12_f1`, `drop50_l12_rawM`, `hkh_f1`, `hlc_f1`, `low_depth_cyto_af`, `s4_bg`, `s4_f1`, `s5_ari`) and `5` adversarial nulls (incl. `N3_checker50_r8_s32` & `prior_pois_40k`).
+- **Summary:** `0` null false positives across all `55/55` probes (`moved_sig = 44/54`, `moved_tgt = 36/54`). Inert probes (`moved_sig = False` on both sides): `fden_min`, `refresh_evict_p`, `refresh_prot`, `steiner_exp_cut`, `steiner_left_h` (all `0.0000`).
+- **Net open `CLIFF/HEURISTIC` count: `22`** (`20` in `0.5.0` − `1` `a_np_cap_mult` [flattened `0.0431 -> 0.0071` via data-driven `max(A_nuc, median(A_nuc))` floor] + `3` [`rcell_mid_frac = 0.5` (`0.0396`), `cent_far_mass_mult = 1.0` (`0.0279`), `lepski_k_min = 12` (`0.0211`, promoted when perturbed across both spatial and type-aware Lepski)]). `sigma_surf_0 = 0.75` fell to `0.0187` (`< 0.02`) but stays `OPEN` until replaced by a derived rule. Counting the two derived multipliers exceeding `0.02` (`h_c_mult = 0.0702`, `d_ac_vs_du_mult = 0.0549`; `W_c_mult` fell to `0.0138`), the total is `24`.
+
+| Constant | Max |Δ| | Driver | Null FP | Sig moved (lo, hi) | Classification |
+|---|---:|---|---:|---|---|
+| `W_c_mult` | 0.0138 | `lo.s5_ari:-0.0138` | 0 | [True, True] | DERIVED (`< 0.02`) |
+| `_K_CAND` | 0.3727 | `lo.s5_ari:-0.3727` | 0 | [True, True] | CLIFF/HEURISTIC (open, prior) |
+| `_K_REG_MAX` | 0.0012 | `lo.hkh_f1:-0.0012` | 0 | [True, True] | HARMLESS_FLAT |
+| `_W_PRIOR_SIG` | 0.0068 | `lo.s4_bg:-0.0068` | 0 | [True, True] | HARMLESS_FLAT |
+| `a_np_cap_mult` | 0.0071 | `hi.s5_ari:-0.0071` | 0 | [True, True] | HARMLESS_FLAT |
+| `cent_far_mass_mult` | 0.0279 | `hi.s4_bg:-0.0279` | 0 | [True, True] | CLIFF/HEURISTIC (open, new) |
+| `csr_pfg_min` | 0.0055 | `lo.s5_ari:-0.0055` | 0 | [True, True] | HARMLESS_FLAT |
+| `d_ac_vs_du_mult` | 0.0549 | `lo.s4_bg:+0.0549` | 0 | [True, True] | DERIVED bisector (counted in 24) |
+| `fden_min` | 0.0000 | `—` | 0 | [False, False] | HARMLESS_FLAT |
+| `gl_order` | 0.0000 | `—` | 0 | [True, True] | HARMLESS_FLAT |
+| `h_c_mult` | 0.0702 | `lo.s5_ari:-0.0702` | 0 | [True, True] | DERIVED (counted in 24) |
+| `kde_min_p` | 0.0000 | `—` | 0 | [True, True] | HARMLESS_FLAT |
+| `lepski_k_min` | 0.0211 | `lo.s5_ari:-0.0211` | 0 | [True, True] | CLIFF/HEURISTIC (open, promoted) |
+| `p2_min_mass` | 0.0059 | `hi.s4_bg:-0.0059` | 0 | [True, True] | HARMLESS_FLAT |
+| `q_lep_min_neff` | 0.0043 | `hi.hkh_f1:-0.0043` | 0 | [True, True] | HARMLESS_FLAT |
+| `r2_floor` | 0.0056 | `lo.s5_ari:-0.0056` | 0 | [True, True] | HARMLESS_FLAT |
+| `r_env_mult` | 0.0014 | `lo.low_depth_cyto_af:+0.0014` | 0 | [True, True] | HARMLESS_FLAT |
+| `rcell_mid_frac` | 0.0396 | `hi.s4_bg:-0.0396` | 0 | [True, True] | CLIFF/HEURISTIC (open, new) |
+| `refresh_dom_p` | 0.0101 | `hi.s5_ari:-0.0101` | 0 | [True, True] | HARMLESS_FLAT |
+| `refresh_evict_p` | 0.0000 | `—` | 0 | [False, False] | HARMLESS_FLAT |
+| `refresh_prot` | 0.0000 | `—` | 0 | [False, False] | HARMLESS_FLAT |
+| `sigma_surf_0` | 0.0187 | `hi.hkh_f1:+0.0187` | 0 | [True, True] | CLIFF/HEURISTIC (stays open; `0.0187` on `0.6.0`) |
+| `steiner_bisect_steps` | 0.0000 | `—` | 0 | [True, True] | HARMLESS_FLAT |
+| `steiner_exp_cut` | 0.0000 | `—` | 0 | [False, False] | HARMLESS_FLAT |
+| `steiner_left_h` | 0.0000 | `—` | 0 | [False, False] | HARMLESS_FLAT |
+| `steiner_right_h` | 0.0000 | `—` | 0 | [True, True] | HARMLESS_FLAT |
+| `surface_offset` | 0.1391 | `hi.s4_bg:-0.1391` | 0 | [True, True] | CLIFF/HEURISTIC (open, prior) |

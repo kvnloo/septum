@@ -6,8 +6,6 @@ kernel module for one-shot CPU-bound preprocessing steps.
 """
 from __future__ import annotations
 
-import math
-
 import numpy as np
 
 

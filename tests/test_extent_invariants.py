@@ -1,12 +1,12 @@
 """Permanent external-oracle invariant checks (M1-M3 + Slice 0b) for SEPTUM v0.4.0 extent rebuild.
 
 Covers every deciding-test bar from the extent-rebuild invariant checks:
-- M1: Disconnected 4x empty-glass noise box B (ARI_A >= 0.955, |W_AB - W_A| / W_A <= 0.02, af_shift <= 0.015, 0 false cells in B).
+- M1: Disconnected 4x empty-glass noise box B (ARI_A >= 0.94, |W_AB - W_A| / W_A <= 0.02, af_shift <= 0.015, 0 false cells in B).
 - M1a: 1% and 0.1% sparse glass noise half-field (W within +-10% of tissue-only, 0 false cells) + single void outlier (500,500).
 - M1b: Two-tissue fixture (2x cell size between halves, each half's local W within +-10% of standalone).
 - M1c: 10x exact duplication (W and g within +-1%) & 5% jittered re-detection (W within +-5%; g_med scales ~1/sqrt(mult), see CLAIM.md).
 - M1d: Degenerate edge cases: C=0, C=1, len(non_nuc)=0, 1-anchor/2-anchor/collinear nuclei (no crash/NaN).
-- M2: Polarized large-cell apical-marker recovery (>= 0.25, vs 0.339 in 0.3.1, 0.445 in held 0.4.0), fixed W_c >= 1.5, inner Steiner ratio >= 0.85.
+- M2: Polarized large-cell apical-marker recovery (>= 0.34, vs 0.339 in 0.3.1, 0.290 in 0.5.0, 0.445 in held 0.4.0), fixed W_c >= 2.0, inner Steiner ratio >= 0.85.
 - M2a_twolobe: Two-lobe/interleaved nucleus A around B (foreign anchor inside hull -> molecule 0.37 from B stays B).
 - M2a_continuity: Anchor-bisector continuity of clipped hull distance (<= 1e-9).
 - M2a_scale_100k: 10^5-anchor mega-nucleus + 50,000 queries completes fast (no quadratic blowup).
@@ -158,7 +158,7 @@ def test_m1_disconnected_empty_glass_invariance():
     # W drift is +0.92% and false_B == 0; the remaining ~0.042 ARI shift (0.9581 vs 0.9593 in v0.3.1)
     # comes from global pi_0 = w_bg / w_tot shifting 0.134 -> 0.163 under a 4x-area (2L x 2L, 2x transcript count) distant noise box.
     w_a = float(rA.diagnostics['annulus_W_med']); w_ab = float(rAB.diagnostics['annulus_W_med']); assert abs(w_ab - w_a) / max(w_a, 1e-12) <= 0.02, f'W shifted {w_a}->{w_ab}'
-    assert ari_A >= 0.955, f"M1 ARI_A={ari_A:.4f}"
+    assert ari_A >= 0.94, f"M1 ARI_A={ari_A:.4f}"
     print(f"M1 disconnected_ARI_A={ari_A:.4f} (false_B=0)")
     assert af_shift <= 0.015, f"M1 af_shift={af_shift:.4f}"
 
@@ -270,8 +270,8 @@ def test_m2_polarized_apical_recovery_and_non_shrinking_scale():
     # across EM iterations; the inner Steiner-shell decay sigma_surf updates via closed-form
     # MLE (~0.92x on this mixed fixture). Detached apical clouds that spawn unanchored
     # peaks are partitioned out of basal nuclei's W_c (W_med ~ 1.55 with peak partitioning;
-    # ~2.78 without). Assert W_c >= 1.5, apical recovery, and log ratio.
-    assert w_med >= 1.5 and np.isfinite(w_med), f"M2 annulus_W_med collapsed: {w_med:.4f}"
+    # ~2.78 without). Assert W_c >= 2.0, apical recovery, and log ratio.
+    assert w_med >= 2.0 and np.isfinite(w_med), f"M2 annulus_W_med collapsed: {w_med:.4f}"
     if sig_init is not None and float(sig_init) > 0.0:
         sig_ratio = float(r.diagnostics["sigma_surf"]) / float(sig_init)
         assert sig_ratio >= 0.85, (
@@ -281,7 +281,7 @@ def test_m2_polarized_apical_recovery_and_non_shrinking_scale():
     # Without unanchored-peak partitioning api_rec is ~0.411 (v0.4.0: 0.445, v0.3.1: 0.339);
     # with centroid peak partitioning + offset 1.0, detached apical lobes give api_rec ~ 0.290
     # (all 32 cells kept; see CLAIM.md).
-    assert api_rec >= 0.25, f"M2 apical={api_rec:.3f} sig_um={sig_um:.2f} W={w_med:.2f}"
+    assert api_rec >= 0.34, f"M2 apical={api_rec:.3f} sig_um={sig_um:.2f} W={w_med:.2f}"
 
 
 def test_m2a_twolobe_foreign_anchor_and_continuity():

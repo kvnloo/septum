@@ -2260,6 +2260,159 @@ local_null_statistics(
     return {zsp_arr, zgn_arr, lmeso_arr, ymed_arr};
 }
 
+
+struct WMedPair {
+    double val;
+    double w;
+    int64_t idx;
+};
+
+static inline double weighted_lower_median(std::vector<WMedPair>& buf, double fallback, double eps) {
+    if (buf.empty()) return fallback;
+    double tot = 0.0;
+    for (const auto& p : buf) tot += p.w;
+    if (!(tot > eps)) return fallback;
+    std::sort(buf.begin(), buf.end(), [](const WMedPair& a, const WMedPair& b) {
+        if (a.val != b.val) return a.val < b.val;
+        return a.idx < b.idx;
+    });
+    const double half = 0.5 * tot;
+    double cs = 0.0;
+    for (const auto& p : buf) {
+        cs += p.w;
+        if (cs >= half) return p.val;
+    }
+    return buf.back().val;
+}
+
+static py::array_t<double> repool_type_aware_reach_cpp(
+    py::array_t<double, py::array::c_style | py::array::forcecast> lA_arr,
+    py::array_t<double, py::array::c_style | py::array::forcecast> lB_arr,
+    py::array_t<uint8_t, py::array::c_style | py::array::forcecast> bpos_arr,
+    py::array_t<int64_t, py::array::c_style | py::array::forcecast> cnn_arr,
+    py::array_t<double, py::array::c_style | py::array::forcecast> Qn_arr,
+    py::array_t<int64_t, py::array::c_style | py::array::forcecast> scales_arr,
+    double sd_log,
+    double z_lep,
+    double z_t,
+    double eps,
+    int n_threads
+) {
+    const int64_t n_pr = lA_arr.shape(0);
+    const int64_t k_lim = cnn_arr.shape(1);
+    const int64_t K = Qn_arr.shape(1);
+    const int64_t n_sc = scales_arr.shape(0);
+    const double* lA = lA_arr.data();
+    const double* lB = lB_arr.data();
+    const uint8_t* bpos = bpos_arr.data();
+    const int64_t* cnn = cnn_arr.data();
+    const double* Qn = Qn_arr.data();
+    const int64_t* scales = scales_arr.data();
+
+    py::array_t<double> out_arr(n_pr);
+    double* out = out_arr.mutable_data();
+    if (n_pr <= 0 || n_sc <= 0 || k_lim <= 0) {
+        std::fill(out, out + std::max<int64_t>(n_pr, 0), 0.0);
+        return out_arr;
+    }
+
+    const int nt = std::max(1, n_threads);
+    (void)nt;
+    const double sd2 = sd_log * sd_log;
+
+    {
+        py::gil_scoped_release nogil;
+#ifdef _OPENMP
+#pragma omp parallel num_threads(nt)
+#endif
+        {
+            std::vector<double> w_ty(static_cast<size_t>(k_lim));
+            std::vector<WMedPair> bufA;
+            std::vector<WMedPair> bufB;
+            bufA.reserve(static_cast<size_t>(k_lim));
+            bufB.reserve(static_cast<size_t>(k_lim));
+            std::vector<double> hA_m(static_cast<size_t>(n_sc)), hA_n(static_cast<size_t>(n_sc));
+            std::vector<double> hB_m(static_cast<size_t>(n_sc)), hB_n(static_cast<size_t>(n_sc));
+
+            auto run_lepski = [&](const int64_t* row, double lAi, double lBi, bool use_ty,
+                                  double& outA, double& outB, double& outNB) {
+                auto ws = [&](int64_t a0, int64_t b0, double& mA, double& mB, double& nA, double& nB) {
+                    bufA.clear(); bufB.clear();
+                    double swA = 0.0, swA2 = 0.0, swB = 0.0, swB2 = 0.0;
+                    for (int64_t j = a0; j < b0; ++j) {
+                        const int64_t c = row[j];
+                        const double w = use_ty ? w_ty[static_cast<size_t>(j)] : 1.0;
+                        bufA.push_back({lA[c], w, j});
+                        swA += w; swA2 += w * w;
+                        if (bpos[c]) {
+                            bufB.push_back({lB[c], w, j});
+                            swB += w; swB2 += w * w;
+                        }
+                    }
+                    mA = weighted_lower_median(bufA, lAi, eps);
+                    mB = weighted_lower_median(bufB, lBi, eps);
+                    nA = std::max((swA * swA) / std::max(swA2, eps), 1.0);
+                    nB = std::max((swB * swB) / std::max(swB2, eps), 1.0);
+                };
+                const int64_t k0 = scales[0];
+                double cA = 0.0, cB = 0.0, cnA = 1.0, cnB = 1.0;
+                ws(0, k0, cA, cB, cnA, cnB);
+                hA_m[0] = cA; hA_n[0] = cnA;
+                hB_m[0] = cB; hB_n[0] = cnB;
+                for (int64_t si = 0; si < n_sc - 1; ++si) {
+                    const int64_t ka = scales[si], kb = scales[si + 1];
+                    double aA = 0.0, aB = 0.0, anA = 1.0, anB = 1.0;
+                    ws(ka, kb, aA, aB, anA, anB);
+                    bool ok = true;
+                    for (int64_t sj = 0; sj <= si; ++sj) {
+                        const double seA = z_lep * sd_log * std::sqrt(1.0 / hA_n[static_cast<size_t>(sj)] + 1.0 / anA);
+                        const double seB = z_lep * sd_log * std::sqrt(1.0 / hB_n[static_cast<size_t>(sj)] + 1.0 / anB);
+                        if (std::abs(aA - hA_m[static_cast<size_t>(sj)]) > seA ||
+                            std::abs(aB - hB_m[static_cast<size_t>(sj)]) > seB) {
+                            ok = false; break;
+                        }
+                    }
+                    if (!ok) break;
+                    double nAm = 0.0, nBm = 0.0, nnA = 1.0, nnB = 1.0;
+                    ws(0, kb, nAm, nBm, nnA, nnB);
+                    cA = nAm; cB = nBm; cnB = nnB;
+                    hA_m[static_cast<size_t>(si + 1)] = nAm; hA_n[static_cast<size_t>(si + 1)] = nnA;
+                    hB_m[static_cast<size_t>(si + 1)] = nBm; hB_n[static_cast<size_t>(si + 1)] = nnB;
+                }
+                outA = cA; outB = cB; outNB = cnB;
+            };
+
+#ifdef _OPENMP
+#pragma omp for schedule(static)
+#endif
+            for (int64_t i = 0; i < n_pr; ++i) {
+                const int64_t* row = cnn + i * k_lim;
+                const double* qi = Qn + i * K;
+                for (int64_t j = 0; j < k_lim; ++j) {
+                    const double* qj = Qn + row[j] * K;
+                    double dot = 0.0;
+                    for (int64_t k = 0; k < K; ++k) dot += qi[k] * qj[k];
+                    if (dot < 0.0) dot = 0.0;
+                    else if (dot > 1.0) dot = 1.0;
+                    w_ty[static_cast<size_t>(j)] = dot;
+                }
+                double sA = 0.0, sB = 0.0, snB = 1.0;
+                double tA = 0.0, tB = 0.0, tnB = 1.0;
+                run_lepski(row, lA[i], lB[i], false, sA, sB, snB);
+                run_lepski(row, lA[i], lB[i], true, tA, tB, tnB);
+                const double vB = sd2 * (1.0 / tnB + 1.0 / snB);
+                const bool use_t = (tnB >= 12.0) && (std::abs(tB - sB) > z_t * std::sqrt(vB));
+                const double cA = use_t ? tA : sA;
+                const double cB = use_t ? tB : sB;
+                const double Rl = std::sqrt(std::max(std::exp(cA), eps));
+                const double Bl = bpos[i] ? std::exp(cB) : 0.0;
+                out[i] = std::sqrt(Rl * Rl + Bl) - Rl;
+            }
+        }
+    }
+    return out_arr;
+}
+
 }  // namespace
 
 PYBIND11_MODULE(_core, m) {
@@ -2286,5 +2439,6 @@ PYBIND11_MODULE(_core, m) {
     m.def("build_convex_hulls_2d", &build_convex_hulls_2d);
     m.def("validate_convex_hulls_2d", &validate_convex_hulls_2d);
     m.def("compute_hull_d_surf", &compute_hull_d_surf);
+    m.def("repool_type_aware_reach", &repool_type_aware_reach_cpp);
     m.def("has_openmp", &has_openmp);
 }
