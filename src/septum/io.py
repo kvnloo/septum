@@ -161,8 +161,10 @@ def load_transcripts(
         else:
             ov_str, ov_na = _decode_str_with_missing(ov_s, pd)
             ov = np.zeros(len(ov_str), dtype=np.bool_)
-            for idx_o in np.flatnonzero(~ov_na):
-                tok = ov_str[idx_o].strip().lower()
+            for idx_o, raw in enumerate(ov_str):
+                if ov_na[idx_o]:
+                    continue
+                tok = raw.strip().lower()
                 if tok in ("true", "1", "1.0"):
                     ov[idx_o] = True
                 elif tok not in ("false", "0", "0.0", ""):
