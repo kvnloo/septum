@@ -223,7 +223,8 @@ def compute_log_affinities(
     mu, prec, logdet, logdet_ref: float,
     indptr, indices, data, cell_mn, cell_mc, cell_zn, cell_zc,
     qtype, phitype, mnuc_g, mcyto_g, pbg,
-    alpha_within: float, use_gene: bool, sigma_surf: float,
+    alpha_within: float, use_gene: bool, surf_eta,
+    surf_off, surf_w, surf_tau,
     kappa_prior: float, b_prior_bonus: float, log_lam_med: float,
     lam_bg, r_dens: float, bf_gate, kde_smooth: float,
     pavg, beta_g, z_fg_n: float, z_fg_c: float,
@@ -231,7 +232,6 @@ def compute_log_affinities(
 ):
     _ = (n_threads, kde0)
     n, k_cand = cand.shape
-    inv_sig = 1.0 / max(sigma_surf, 1e-4)
     lam_bg_arr = np.asarray(lam_bg, dtype=np.float64)
     bf_gate_arr = np.asarray(bf_gate, dtype=np.float64)
     L0 = np.zeros(n, dtype=np.float64)
@@ -267,7 +267,13 @@ def compute_log_affinities(
             d2_mah = float(dx @ prec[ci] @ dx)
             term_mah = -0.5 * d2_mah - 0.25 * (float(logdet[ci]) - logdet_ref)
             if kappa_prior > 1e-6 and ds[i, s] < 1e8:
-                term_surf = 1.0 - float(ds[i, s]) * inv_sig
+                dsv = float(ds[i, s])
+                sp_tau = float(surf_tau[ci])
+                sp_pen = 0.0
+                if sp_tau > 0.0:
+                    sp_x = (dsv - float(surf_w[ci])) / max(sp_tau, 1e-4)
+                    sp_pen = (sp_x + math.log1p(math.exp(-sp_x)) if sp_x > 0.0 else math.log1p(math.exp(sp_x)))
+                term_surf = (float(surf_off[ci]) - dsv * float(surf_eta[ci])) - sp_pen
                 term_spatial = kappa_prior * term_surf + (1.0 - kappa_prior) * term_mah
             else:
                 term_spatial = term_mah
@@ -644,6 +650,143 @@ def local_null_statistics(
         z_qs.sort()
         zgn[b] = z_qs[1]
     return zsp, zgn, lmeso, ymed
+
+
+
+def _cross2d(ox: float, oy: float, ax: float, ay: float, bx: float, by: float) -> float:
+    return (ax - ox) * (by - oy) - (ay - oy) * (bx - ox)
+
+
+def _pt_seg_dist2(px: float, py: float, ax: float, ay: float, bx: float, by: float) -> float:
+    dx = bx - ax; dy = by - ay; d2 = dx * dx + dy * dy
+    if d2 <= 0.0:
+        return (px - ax) ** 2 + (py - ay) ** 2
+    t = max(0.0, min(1.0, ((px - ax) * dx + (py - ay) * dy) / d2))
+    return (px - (ax + t * dx)) ** 2 + (py - (ay + t * dy)) ** 2
+
+
+def build_convex_hulls_2d(anc_x, anc_y, nuc_indptr, n_pr: int, n_threads: int = 1):
+    _ = n_threads
+    ax = np.asarray(anc_x, dtype=np.float64); ay = np.asarray(anc_y, dtype=np.float64)
+    ip = np.asarray(nuc_indptr, dtype=np.int64)
+    hcx = np.zeros(n_pr, dtype=np.float64); hcy = np.zeros(n_pr, dtype=np.float64)
+    hrad = np.zeros(n_pr, dtype=np.float64); hval = np.zeros(n_pr, dtype=np.bool_)
+    hulls = []
+    for c in range(n_pr):
+        s, e = int(ip[c]), int(ip[c + 1])
+        if e <= s:
+            hulls.append([]); continue
+        xs = ax[s:e]; ys = ay[s:e]
+        x0, x1 = float(xs.min()), float(xs.max()); y0, y1 = float(ys.min()), float(ys.max())
+        cx, cy = 0.5 * (x0 + x1), 0.5 * (y0 + y1)
+        hcx[c], hcy[c] = cx, cy
+        span = max(x1 - x0, y1 - y0)
+        if span <= 0.0:
+            hulls.append([]); continue
+        pts = sorted(set(zip((xs - cx).tolist(), (ys - cy).tolist())))
+        if len(pts) <= 1:
+            hulls.append([]); continue
+        tol = 1e-12 * span * span
+        lo, hi = [], []
+        for p in pts:
+            while len(lo) >= 2 and _cross2d(lo[-2][0], lo[-2][1], lo[-1][0], lo[-1][1], p[0], p[1]) <= tol:
+                lo.pop()
+            lo.append(p)
+        for p in reversed(pts):
+            while len(hi) >= 2 and _cross2d(hi[-2][0], hi[-2][1], hi[-1][0], hi[-1][1], p[0], p[1]) <= tol:
+                hi.pop()
+            hi.append(p)
+        lo = lo[:-1] + hi[:-1]
+        if len(lo) < 2:
+            lo = [pts[0], pts[-1]]
+        rmax2 = max(p[0] * p[0] + p[1] * p[1] for p in lo)
+        hrad[c] = math.sqrt(rmax2)
+        hval[c] = (len(lo) >= 2 and rmax2 > 0.0)
+        hulls.append([(p[0] + cx, p[1] + cy) for p in lo])
+    hip = np.zeros(n_pr + 1, dtype=np.int64)
+    tot = 0
+    for c, hv in enumerate(hulls):
+        hip[c] = tot; tot += len(hv)
+    hip[n_pr] = tot
+    hx = np.empty(tot, dtype=np.float64); hy = np.empty(tot, dtype=np.float64)
+    for c, hv in enumerate(hulls):
+        p0 = int(hip[c])
+        for i, (vx, vy) in enumerate(hv):
+            hx[p0 + i] = vx; hy[p0 + i] = vy
+    return hip, hx, hy, hcx, hcy, hrad, hval
+
+
+def validate_convex_hulls_2d(hull_indptr, hull_x, hull_y, hull_r, hull_valid, anc_x, anc_y, nuc_indptr, nbr_indptr, nbr_idx, n_pr: int, n_threads: int = 1):
+    _ = n_threads
+    out = np.array(hull_valid, dtype=np.bool_, copy=True)
+    for c in range(n_pr):
+        if not out[c]:
+            continue
+        hs, he = int(hull_indptr[c]), int(hull_indptr[c + 1]); hn = he - hs
+        if hn < 2:
+            out[c] = False; continue
+        xs = hull_x[hs:he]; ys = hull_y[hs:he]
+        xmin, xmax = float(xs.min()), float(xs.max()); ymin, ymax = float(ys.min()), float(ys.max())
+        tol = 1e-12 * max(float(hull_r[c]) ** 2, 1e-18)
+        ok = True
+        for ni in range(int(nbr_indptr[c]), int(nbr_indptr[c + 1])):
+            if not ok: break
+            c2 = int(nbr_idx[ni])
+            if c2 == c: continue
+            for j in range(int(nuc_indptr[c2]), int(nuc_indptr[c2 + 1])):
+                px, py = float(anc_x[j]), float(anc_y[j])
+                if px < xmin - 1e-9 or px > xmax + 1e-9 or py < ymin - 1e-9 or py > ymax + 1e-9:
+                    continue
+                if hn == 2:
+                    if _pt_seg_dist2(px, py, float(xs[0]), float(ys[0]), float(xs[1]), float(ys[1])) <= tol:
+                        ok = False; break
+                else:
+                    inside = True
+                    for k in range(hn):
+                        k2 = (k + 1) % hn
+                        if _cross2d(float(xs[k]), float(ys[k]), float(xs[k2]), float(ys[k2]), px, py) < -tol:
+                            inside = False; break
+                    if inside:
+                        ok = False; break
+        out[c] = ok
+    return out
+
+
+def compute_hull_d_surf(pts2, cand, ds, hs, has_z: bool, dz, hull_indptr, hull_x, hull_y, hull_valid, n_pr: int, n_threads: int = 1):
+    _ = n_threads
+    n, k_cand = cand.shape
+    for i in range(n):
+        px, py = float(pts2[i, 0]), float(pts2[i, 1])
+        for s in range(k_cand):
+            if not hs[i, s]:
+                continue
+            c = int(cand[i, s])
+            if c <= 0 or c > n_pr:
+                continue
+            ci = c - 1
+            if not hull_valid[ci]:
+                continue
+            st, en = int(hull_indptr[ci]), int(hull_indptr[ci + 1]); hn = en - st
+            if hn < 2:
+                continue
+            inside = hn >= 3
+            min_d2 = float("inf")
+            for k in range(hn):
+                k2 = (k + 1) % hn
+                x1, y1 = float(hull_x[st + k]), float(hull_y[st + k])
+                x2, y2 = float(hull_x[st + k2]), float(hull_y[st + k2])
+                if inside and _cross2d(x1, y1, x2, y2, px, py) < 0.0:
+                    inside = False
+                e2 = _pt_seg_dist2(px, py, x1, y1, x2, y2)
+                if e2 < min_d2:
+                    min_d2 = e2
+            d_xy = 0.0 if inside else math.sqrt(max(min_d2, 0.0))
+            if has_z:
+                dzi = float(dz[i, s])
+                ds[i, s] = math.hypot(d_xy, dzi) if dzi > 0.0 else d_xy
+            else:
+                ds[i, s] = d_xy
+
 
 
 def has_openmp() -> bool:

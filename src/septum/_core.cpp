@@ -753,7 +753,10 @@ std::pair<py::array_t<double>, py::array_t<double>> compute_log_affinities(
     const ArrF64& pbg_arr,
     double alpha_within,
     bool use_gene,
-    double sigma_surf,
+    const ArrF64& surf_eta_arr,
+    const ArrF64& surf_off_arr,
+    const ArrF64& surf_w_arr,
+    const ArrF64& surf_tau_arr,
     double kappa_prior,
     double b_prior_bonus,
     double log_lam_med,
@@ -808,7 +811,10 @@ std::pair<py::array_t<double>, py::array_t<double>> compute_log_affinities(
     double* L0 = L0_arr.mutable_data();
     double* Lfg = Lfg_arr.mutable_data();
 
-    const double inv_sig = 1.0 / std::max(sigma_surf, 1e-4);
+    const double* surf_eta_vec = surf_eta_arr.data();
+    const double* surf_off_vec = surf_off_arr.data();
+    const double* surf_w_vec = surf_w_arr.data();
+    const double* surf_tau_vec = surf_tau_arr.data();
     const double* lam_bg_vec = lam_bg_arr.data();
     const double* bf_gate_vec = bf_gate_arr.data();
     const double w_surf = kappa_prior;
@@ -881,8 +887,13 @@ std::pair<py::array_t<double>, py::array_t<double>> compute_log_affinities(
                 double term_spatial = term_mah;
                 if (w_surf > 1e-6 && ds[cb + s] < 1e8) {
                     const double dsv = ds[cb + s];
-                    // Mean-centered exponential shell log-density: E_Exp(b)[1 - d / b] = 0.
-                    const double term_surf = 1.0 - dsv * inv_sig;
+                    double sp_pen = 0.0;
+                    const double sp_tau = surf_tau_vec[ci];
+                    if (sp_tau > 0.0) {
+                        const double sp_x = (dsv - surf_w_vec[ci]) / std::max(sp_tau, 1e-4);
+                        sp_pen = (sp_x > 0.0 ? (sp_x + std::log1p(std::exp(-sp_x))) : std::log1p(std::exp(sp_x)));
+                    }
+                    const double term_surf = (surf_off_vec[ci] - dsv * surf_eta_vec[ci]) - sp_pen;
                     term_spatial = w_surf * term_surf + (1.0 - w_surf) * term_mah;
                 }
 
@@ -1565,6 +1576,311 @@ double deterministic_sum_1d(const ArrF64& arr) {
     return s;
 }
 
+
+// ---------------------------------------------------------------------------
+// 2D clipped convex-hull nuclear surface distance
+// ---------------------------------------------------------------------------
+static inline double cross2d(double ox, double oy, double ax, double ay, double bx, double by) {
+    return (ax - ox) * (by - oy) - (ay - oy) * (bx - ox);
+}
+
+static inline double pt_seg_dist2(double px, double py, double ax, double ay, double bx, double by) {
+    const double dx = bx - ax;
+    const double dy = by - ay;
+    const double d2 = dx * dx + dy * dy;
+    if (d2 <= 0.0) {
+        const double ex = px - ax, ey = py - ay;
+        return ex * ex + ey * ey;
+    }
+    double t = ((px - ax) * dx + (py - ay) * dy) / d2;
+    if (t < 0.0) t = 0.0;
+    else if (t > 1.0) t = 1.0;
+    const double ex = px - (ax + t * dx);
+    const double ey = py - (ay + t * dy);
+    return ex * ex + ey * ey;
+}
+
+using HullI64Mut = py::array_t<int64_t>;
+using HullF64Mut = py::array_t<double>;
+using HullBoolMut = py::array_t<bool>;
+std::tuple<HullI64Mut, HullF64Mut, HullF64Mut, HullF64Mut, HullF64Mut, HullF64Mut, HullBoolMut>
+build_convex_hulls_2d(
+    const ArrF64& anc_x_arr,
+    const ArrF64& anc_y_arr,
+    const ArrI64& nuc_indptr_arr,
+    int64_t n_pr,
+    int n_threads
+) {
+    const double* ax = anc_x_arr.data();
+    const double* ay = anc_y_arr.data();
+    const int64_t* ip = nuc_indptr_arr.data();
+
+    std::vector<std::vector<std::pair<double, double>>> hulls(static_cast<size_t>(std::max<int64_t>(n_pr, 0)));
+    ArrF64Mut hcx_arr(std::max<int64_t>(n_pr, 0));
+    ArrF64Mut hcy_arr(std::max<int64_t>(n_pr, 0));
+    ArrF64Mut hrad_arr(std::max<int64_t>(n_pr, 0));
+    HullBoolMut hval_arr(std::max<int64_t>(n_pr, 0));
+    double* hcx = hcx_arr.mutable_data();
+    double* hcy = hcy_arr.mutable_data();
+    double* hrad = hrad_arr.mutable_data();
+    bool* hval = hval_arr.mutable_data();
+
+    const int nt = std::max(1, n_threads);
+    #ifdef _OPENMP
+    #pragma omp parallel num_threads(nt) if(n_pr >= 128)
+    #endif
+    {
+        std::vector<std::pair<double, double>> pts;
+        std::vector<std::pair<double, double>> lo, hi;
+        #ifdef _OPENMP
+        #pragma omp for schedule(dynamic, 32)
+        #endif
+        for (int64_t c = 0; c < n_pr; ++c) {
+            const int64_t s = ip[c], e = ip[c + 1];
+            const int64_t m = e - s;
+            if (m <= 0) {
+                hcx[c] = 0.0; hcy[c] = 0.0; hrad[c] = 0.0; hval[c] = false;
+                continue;
+            }
+            pts.resize(static_cast<size_t>(m));
+            double x0 = ax[s], x1 = ax[s], y0 = ay[s], y1 = ay[s];
+            for (int64_t i = 0; i < m; ++i) {
+                const double vx = ax[s + i], vy = ay[s + i];
+                pts[static_cast<size_t>(i)] = {vx, vy};
+                if (vx < x0) x0 = vx;
+                if (vx > x1) x1 = vx;
+                if (vy < y0) y0 = vy;
+                if (vy > y1) y1 = vy;
+            }
+            const double cx = 0.5 * (x0 + x1);
+            const double cy = 0.5 * (y0 + y1);
+            hcx[c] = cx; hcy[c] = cy;
+            const double span = std::max(x1 - x0, y1 - y0);
+            if (span <= 0.0) {
+                hrad[c] = 0.0; hval[c] = false;
+                continue;
+            }
+            // Shift to local center for numerical stability at huge offsets
+            for (auto& p : pts) { p.first -= cx; p.second -= cy; }
+            std::sort(pts.begin(), pts.end());
+            // Deduplicate exact coordinates
+            size_t u = 1;
+            for (size_t i = 1; i < pts.size(); ++i) {
+                if (pts[i].first != pts[u - 1].first || pts[i].second != pts[u - 1].second) {
+                    pts[u++] = pts[i];
+                }
+            }
+            pts.resize(u);
+            if (u <= 1) {
+                hrad[c] = 0.0; hval[c] = false;
+                continue;
+            }
+            lo.clear(); hi.clear();
+            const double tol = 1e-12 * span * span;
+            for (size_t i = 0; i < u; ++i) {
+                while (lo.size() >= 2 && cross2d(lo[lo.size()-2].first, lo[lo.size()-2].second,
+                                                 lo.back().first, lo.back().second,
+                                                 pts[i].first, pts[i].second) <= tol) {
+                    lo.pop_back();
+                }
+                lo.push_back(pts[i]);
+            }
+            for (size_t i = u; i-- > 0;) {
+                while (hi.size() >= 2 && cross2d(hi[hi.size()-2].first, hi[hi.size()-2].second,
+                                                 hi.back().first, hi.back().second,
+                                                 pts[i].first, pts[i].second) <= tol) {
+                    hi.pop_back();
+                }
+                hi.push_back(pts[i]);
+            }
+            if (lo.size() > 0) lo.pop_back();
+            if (hi.size() > 0) hi.pop_back();
+            lo.insert(lo.end(), hi.begin(), hi.end());
+            if (lo.size() < 2) {
+                // Collinear: keep extreme endpoints (pts.front(), pts.back())
+                lo.clear();
+                lo.push_back(pts.front());
+                lo.push_back(pts.back());
+            }
+            double rmax2 = 0.0;
+            for (auto& p : lo) {
+                const double r2 = p.first * p.first + p.second * p.second;
+                if (r2 > rmax2) rmax2 = r2;
+                p.first += cx; p.second += cy;
+            }
+            hrad[c] = std::sqrt(rmax2);
+            hval[c] = (lo.size() >= 2 && rmax2 > 0.0);
+            hulls[static_cast<size_t>(c)].swap(lo);
+        }
+    }
+
+    HullI64Mut hip_arr(n_pr + 1);
+    int64_t* hip = hip_arr.mutable_data();
+    int64_t tot = 0;
+    for (int64_t c = 0; c < n_pr; ++c) {
+        hip[c] = tot;
+        tot += static_cast<int64_t>(hulls[static_cast<size_t>(c)].size());
+    }
+    hip[n_pr] = tot;
+    ArrF64Mut hx_arr(tot);
+    ArrF64Mut hy_arr(tot);
+    double* hx = hx_arr.mutable_data();
+    double* hy = hy_arr.mutable_data();
+    for (int64_t c = 0; c < n_pr; ++c) {
+        const auto& hv = hulls[static_cast<size_t>(c)];
+        int64_t p0 = hip[c];
+        for (size_t i = 0; i < hv.size(); ++i) {
+            hx[p0 + static_cast<int64_t>(i)] = hv[i].first;
+            hy[p0 + static_cast<int64_t>(i)] = hv[i].second;
+        }
+    }
+    (void)nt;
+    return {hip_arr, hx_arr, hy_arr, hcx_arr, hcy_arr, hrad_arr, hval_arr};
+}
+
+HullBoolMut validate_convex_hulls_2d(
+    const ArrI64& hull_indptr_arr,
+    const ArrF64& hull_x_arr,
+    const ArrF64& hull_y_arr,
+    const ArrF64& hull_r_arr,
+    const ArrBool& hull_valid_arr,
+    const ArrF64& anc_x_arr,
+    const ArrF64& anc_y_arr,
+    const ArrI64& nuc_indptr_arr,
+    const ArrI64& nbr_indptr_arr,
+    const ArrI32& nbr_idx_arr,
+    int64_t n_pr,
+    int n_threads
+) {
+    const int64_t* hip = hull_indptr_arr.data();
+    const double* hx = hull_x_arr.data();
+    const double* hy = hull_y_arr.data();
+    const double* hrad = hull_r_arr.data();
+    const bool* hval_in = hull_valid_arr.data();
+    const double* ax = anc_x_arr.data();
+    const double* ay = anc_y_arr.data();
+    const int64_t* nip = nuc_indptr_arr.data();
+    const int64_t* nbip = nbr_indptr_arr.data();
+    const int32_t* nbix = nbr_idx_arr.data();
+
+    HullBoolMut out_arr(std::max<int64_t>(n_pr, 0));
+    bool* out = out_arr.mutable_data();
+    for (int64_t c = 0; c < n_pr; ++c) out[c] = hval_in[c];
+
+    const int nt = std::max(1, n_threads);
+    #ifdef _OPENMP
+    #pragma omp parallel for schedule(dynamic, 32) num_threads(nt) if(n_pr >= 128)
+    #endif
+    for (int64_t c = 0; c < n_pr; ++c) {
+        if (!out[c]) continue;
+        const int64_t hs = hip[c], he = hip[c + 1], hn = he - hs;
+        if (hn < 2) { out[c] = false; continue; }
+        double xmin = hx[hs], xmax = hx[hs], ymin = hy[hs], ymax = hy[hs];
+        for (int64_t k = hs + 1; k < he; ++k) {
+            if (hx[k] < xmin) xmin = hx[k];
+            if (hx[k] > xmax) xmax = hx[k];
+            if (hy[k] < ymin) ymin = hy[k];
+            if (hy[k] > ymax) ymax = hy[k];
+        }
+        const double tol = 1e-12 * std::max(hrad[c] * hrad[c], 1e-18);
+        const int64_t ns = nbip[c], ne = nbip[c + 1];
+        bool ok = true;
+        for (int64_t ni = ns; ni < ne && ok; ++ni) {
+            const int32_t c2 = nbix[ni];
+            if (c2 == c) continue;
+            const int64_t as = nip[c2], ae = nip[c2 + 1];
+            for (int64_t j = as; j < ae; ++j) {
+                const double px = ax[j], py = ay[j];
+                if (px < xmin - 1e-9 || px > xmax + 1e-9 || py < ymin - 1e-9 || py > ymax + 1e-9) continue;
+                if (hn == 2) {
+                    if (pt_seg_dist2(px, py, hx[hs], hy[hs], hx[hs+1], hy[hs+1]) <= tol) {
+                        ok = false; break;
+                    }
+                } else {
+                    bool inside = true;
+                    for (int64_t k = 0; k < hn; ++k) {
+                        const int64_t k2 = (k + 1 == hn) ? 0 : (k + 1);
+                        if (cross2d(hx[hs+k], hy[hs+k], hx[hs+k2], hy[hs+k2], px, py) < -tol) {
+                            inside = false; break;
+                        }
+                    }
+                    if (inside) { ok = false; break; }
+                }
+            }
+        }
+        out[c] = ok;
+    }
+    (void)nt;
+    return out_arr;
+}
+
+void compute_hull_d_surf(
+    const ArrF64& pts2_arr,
+    const ArrI32& cand_arr,
+    ArrF64Mut& ds_arr,
+    const ArrBool& hs_arr,
+    bool has_z,
+    const ArrF64& dz_arr,
+    const ArrI64& hull_indptr_arr,
+    const ArrF64& hull_x_arr,
+    const ArrF64& hull_y_arr,
+    const ArrBool& hull_valid_arr,
+    int64_t n_pr,
+    int n_threads
+) {
+    const int64_t n = cand_arr.shape(0);
+    const int64_t k_cand = cand_arr.shape(1);
+    const double* pts = pts2_arr.data();
+    const int32_t* cand = cand_arr.data();
+    double* ds = ds_arr.mutable_data();
+    const bool* hs = hs_arr.data();
+    const double* dz = has_z ? dz_arr.data() : nullptr;
+    const int64_t* hip = hull_indptr_arr.data();
+    const double* hx = hull_x_arr.data();
+    const double* hy = hull_y_arr.data();
+    const bool* hval = hull_valid_arr.data();
+
+    const int nt = std::max(1, n_threads);
+    #ifdef _OPENMP
+    #pragma omp parallel for schedule(static) num_threads(nt) if(n >= 4096)
+    #endif
+    for (int64_t i = 0; i < n; ++i) {
+        const double px = pts[i * 2 + 0];
+        const double py = pts[i * 2 + 1];
+        const int64_t base = i * k_cand;
+        for (int64_t s = 0; s < k_cand; ++s) {
+            if (!hs[base + s]) continue;
+            const int32_t c = cand[base + s];
+            if (c <= 0 || c > n_pr) continue;
+            const int32_t ci = c - 1;
+            if (!hval[ci]) continue;
+            const int64_t st = hip[ci], en = hip[ci + 1], hn = en - st;
+            if (hn < 2) continue;
+            double d_xy = 0.0;
+            bool inside = (hn >= 3);
+            double min_d2 = std::numeric_limits<double>::infinity();
+            for (int64_t k = 0; k < hn; ++k) {
+                const int64_t k2 = (k + 1 == hn) ? 0 : (k + 1);
+                const double x1 = hx[st + k], y1 = hy[st + k];
+                const double x2 = hx[st + k2], y2 = hy[st + k2];
+                if (inside && cross2d(x1, y1, x2, y2, px, py) < 0.0) {
+                    inside = false;
+                }
+                const double e2 = pt_seg_dist2(px, py, x1, y1, x2, y2);
+                if (e2 < min_d2) min_d2 = e2;
+            }
+            d_xy = inside ? 0.0 : std::sqrt(std::max(min_d2, 0.0));
+            if (has_z && dz != nullptr) {
+                const double dzi = dz[base + s];
+                ds[base + s] = (dzi > 0.0) ? std::hypot(d_xy, dzi) : d_xy;
+            } else {
+                ds[base + s] = d_xy;
+            }
+        }
+    }
+    (void)nt;
+}
+
 bool has_openmp() {
 #ifdef _OPENMP
     return true;
@@ -1967,5 +2283,8 @@ PYBIND11_MODULE(_core, m) {
     m.def("argmax_assign", &argmax_assign);
     m.def("deterministic_sum_1d", &deterministic_sum_1d);
     m.def("local_null_statistics", &local_null_statistics);
+    m.def("build_convex_hulls_2d", &build_convex_hulls_2d);
+    m.def("validate_convex_hulls_2d", &validate_convex_hulls_2d);
+    m.def("compute_hull_d_surf", &compute_hull_d_surf);
     m.def("has_openmp", &has_openmp);
 }

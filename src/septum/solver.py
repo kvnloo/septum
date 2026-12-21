@@ -16,6 +16,7 @@ import warnings
 from typing import Any
 
 import numpy as np
+from numpy.polynomial.legendre import leggauss as _leggauss
 import scipy.sparse as sp
 from scipy.spatial import cKDTree
 from scipy.special import gammaln, polygamma
@@ -58,6 +59,17 @@ _K_REG_TX = 20000.0
 _M_MAX_CAP = 8000
 _K_CAND = 10
 _K_ANC = 64
+_K_REG_MAX = 1024
+_SURFACE_OFFSET = 1.0
+_GL_ORDER = 32
+_STEINER_LEFT_H = 24.0
+_STEINER_RIGHT_H = 36.0
+_STEINER_EXP_CUT = 40.0
+_STEINER_BISECT_STEPS = 32
+_STEINER_CHUNK = 8192
+_GL_T_RAW, _GL_W_RAW = _leggauss(_GL_ORDER)
+_GL_T = np.ascontiguousarray(0.5 * (_GL_T_RAW + 1.0), dtype=np.float64)
+_GL_W = np.ascontiguousarray(0.5 * _GL_W_RAW, dtype=np.float64)
 _K_PROBE = 400
 _PROBE_TARGET = 4000
 _G_TOP_MP = 384
@@ -308,6 +320,294 @@ def _compute_prior_dm_significance(
     df = max(1.0, float(c_pos - 1) * float(g_eff - 1))
     se = (e0 / df) * math.sqrt(2.0 * df)
     return (s_obs - e0) / max(se, _EPS), max(0.0, (s_obs - e0) / denom)
+
+
+
+
+def _compute_local_annulus_reach(
+    pts2_n: np.ndarray,
+    prior_c: np.ndarray,
+    s_eff_i: np.ndarray,
+    mx2: np.ndarray,
+    my2: np.ndarray,
+    k_d: int,
+    n_pr: int,
+    nt: int,
+    d_kd_pre: np.ndarray | None = None,
+    anc_c0: np.ndarray | None = None,
+    unanc_xy: np.ndarray | None = None,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Local area-conserving disk-annulus reach (W_c, g_loc) in normalized coordinates."""
+    if n_pr <= 0 or pts2_n.shape[0] <= 1:
+        return np.zeros(max(n_pr, 0), dtype=np.float64), np.zeros(max(n_pr, 0), dtype=np.float64)
+    n = pts2_n.shape[0]
+    x = pts2_n[:, 0]; y = pts2_n[:, 1]
+    ord_e = np.lexsort((y, x))
+    xs, ys = x[ord_e], y[ord_e]
+    diff = np.empty(n, dtype=np.bool_); diff[0] = True
+    diff[1:] = (xs[1:] != xs[:-1]) | (ys[1:] != ys[:-1])
+    uid_s = np.cumsum(diff) - 1
+    uid = np.empty(n, dtype=np.int64); uid[ord_e] = uid_s
+    u_n = int(uid_s[-1]) + 1
+    mult = np.bincount(uid, minlength=u_n).astype(np.float64)
+    ux = xs[diff]; uy = ys[diff]
+    if u_n <= 1:
+        return np.zeros(n_pr, dtype=np.float64), np.zeros(n_pr, dtype=np.float64)
+
+    kk = min(max(int(k_d), 1), u_n - 1)
+    if d_kd_pre is not None and u_n == n:
+        a_site: np.ndarray | None = None
+        a_tx = (d_kd_pre * d_kd_pre) / float(kk)
+    else:
+        du, _ = cKDTree(np.column_stack([ux, uy])).query(np.column_stack([ux, uy]), k=kk + 1, workers=nt)
+        a_site = (du[:, kk] ** 2) / float(kk)
+        a_tx = a_site[uid] / mult[uid]
+
+    pos = prior_c > 0
+    inv_p = (prior_c[pos] - 1).astype(np.int64)
+    A_nuc = np.bincount(inv_p, weights=a_tx[pos], minlength=n_pr)
+    un_key = inv_p * (u_n + 1) + uid[pos]
+    _, un_idx = np.unique(un_key, return_index=True)
+    U_nuc = np.bincount(inv_p[un_idx], minlength=n_pr).astype(np.float64)
+    g_raw = np.sqrt(np.maximum(A_nuc, 0.0) / np.maximum(U_nuc, 1.0))
+
+    np_m = ~pos
+    B_raw = np.zeros(n_pr, dtype=np.float64)
+    has_np = bool(np.any(np_m)) and bool(np.any(pos))
+    if has_np:
+        if anc_c0 is not None:
+            own = np.clip(anc_c0[np_m].astype(np.int64) - 1, 0, n_pr - 1)
+        else:
+            _, ix_a = cKDTree(pts2_n[pos]).query(pts2_n[np_m], k=1, workers=nt)
+            own = inv_p[ix_a]
+        # Site-level cap: a single unique non-nuclear site cannot claim more area than its owning nucleus;
+        # dividing by multiplicity after capping preserves exact invariance under exact (d == 0) duplication.
+        if unanc_xy is not None and unanc_xy.shape[0] > 0:
+            cen2 = np.column_stack([mx2, my2])
+            d_u, _ = cKDTree(unanc_xy).query(pts2_n[np_m], k=1, workers=nt)
+            d_ac = np.linalg.norm(pts2_n[np_m] - cen2[own], axis=1)
+            keep_a = d_ac <= d_u
+            np_idx = np.nonzero(np_m)[0][keep_a]
+            own = own[keep_a]
+        else:
+            np_idx = np.nonzero(np_m)[0]
+        if a_site is None:
+            a_np = np.minimum(a_tx[np_idx], np.maximum(A_nuc[own], _EPS))
+        else:
+            u_np = uid[np_idx]
+            a_np = np.minimum(a_site[u_np], np.maximum(A_nuc[own], _EPS)) / mult[u_np]
+        B_raw = np.bincount(own, weights=s_eff_i[np_idx] * a_np, minlength=n_pr)
+
+    if n_pr >= 12:
+        k_lim = min(n_pr, _K_REG_MAX)
+        _, cnn = cKDTree(np.column_stack([mx2, my2])).query(np.column_stack([mx2, my2]), k=k_lim, workers=nt)
+        scales: list[int] = []
+        ks = 12
+        while ks <= k_lim:
+            scales.append(ks)
+            ks *= 2
+        if scales[-1] < k_lim and 2 * k_lim >= 3 * scales[-1]:
+            scales.append(k_lim)
+        sd_log = math.sqrt(float(polygamma(1, max(kk, 1)))) * math.sqrt(0.5 * math.pi)
+        z_lep = math.sqrt(2.0 * math.log(float(max(len(scales) * len(scales), 2))))
+        lA = np.log(np.maximum(A_nuc, _EPS))
+        lB = np.log(np.maximum(B_raw, _EPS))
+        lG = np.log(np.maximum(g_raw, _EPS))
+        k0 = scales[0]
+        cur_A = np.median(lA[cnn[:, :k0]], axis=1)
+        cur_B = np.median(lB[cnn[:, :k0]], axis=1)
+        cur_G = np.median(lG[cnn[:, :k0]], axis=1)
+        alive = np.ones(n_pr, dtype=np.bool_)
+        hist_A = [cur_A]; hist_B = [cur_B]
+        for si in range(len(scales) - 1):
+            ka, kb = scales[si], scales[si + 1]
+            ann_A = np.median(lA[cnn[:, ka:kb]], axis=1)
+            ann_B = np.median(lB[cnn[:, ka:kb]], axis=1)
+            se_ann = sd_log / math.sqrt(float(kb - ka))
+            jump = np.zeros(n_pr, dtype=np.bool_)
+            for sj in range(si + 1):
+                se_d = math.sqrt((sd_log * sd_log) / float(scales[sj]) + se_ann * se_ann)
+                jump |= (np.abs(ann_A - hist_A[sj]) > z_lep * se_d) | (np.abs(ann_B - hist_B[sj]) > z_lep * se_d)
+            alive &= ~jump
+            if not np.any(alive):
+                break
+            nxt_A = np.median(lA[cnn[:, :kb]], axis=1)
+            nxt_B = np.median(lB[cnn[:, :kb]], axis=1)
+            cur_A = np.where(alive, nxt_A, cur_A)
+            cur_B = np.where(alive, nxt_B, cur_B)
+            cur_G = np.where(alive, np.median(lG[cnn[:, :kb]], axis=1), cur_G)
+            hist_A.append(nxt_A); hist_B.append(nxt_B)
+        A_loc = np.exp(cur_A)
+        B_loc = np.where(B_raw > 0.0, np.exp(cur_B), 0.0) if has_np else np.zeros(n_pr, dtype=np.float64)
+        g_loc = np.exp(cur_G)
+    else:
+        A_loc = A_nuc.copy()
+        B_loc = B_raw.copy()
+        g_loc = g_raw.copy()
+
+    R_loc = np.sqrt(np.maximum(A_loc, _EPS))
+    W_c = np.sqrt(R_loc * R_loc + np.maximum(B_loc, 0.0)) - R_loc if has_np else np.zeros(n_pr, dtype=np.float64)
+    return W_c, g_loc
+
+
+def _truncated_steiner_moments(
+    R_c: np.ndarray,
+    W_c: np.ndarray,
+    h_c: np.ndarray,
+    eta: float,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Compute log(Z_1(eta) / (2*pi)) and E_{p_1(eta)}[r] for p_1(r) ~ (R + r) exp(-eta r) sigmoid((W - r) / h).
+
+    Uses 3-segment split Gauss-Legendre quadrature (32 nodes per segment) on [0, a, W, L], where
+    L = min(W + _STEINER_RIGHT_H * h, _STEINER_EXP_CUT / eta) (or W + _STEINER_RIGHT_H * h when
+    eta == 0) and a = clip(W - _STEINER_LEFT_H * h, 0, L), in warning-free log-space.
+    """
+    h = np.maximum(h_c, 1e-4)
+    W = np.maximum(W_c, 0.0)
+    R = np.maximum(R_c, 0.0)
+    L = np.maximum(W + _STEINER_RIGHT_H * h, 1e-6)
+    if eta > 0.0:
+        L = np.minimum(L, _STEINER_EXP_CUT / eta)
+    a = np.clip(W - _STEINER_LEFT_H * h, 0.0, L)
+    bm = np.clip(W, a, L)
+    d2 = bm - a
+    d3 = L - bm
+    r = np.concatenate(
+        [a[:, None] * _GL_T[None, :], a[:, None] + d2[:, None] * _GL_T[None, :], bm[:, None] + d3[:, None] * _GL_T[None, :]],
+        axis=1,
+    )
+    w = np.concatenate(
+        [a[:, None] * _GL_W[None, :], d2[:, None] * _GL_W[None, :], d3[:, None] * _GL_W[None, :]],
+        axis=1,
+    )
+    x = (r - W[:, None]) / h[:, None]
+    spv = np.maximum(x, 0.0) + np.log1p(np.exp(-np.abs(x)))
+    lp = (-eta * r if eta > 0.0 else 0.0) - spv
+    m = np.max(lp, axis=1, keepdims=True)
+    wt = w * (R[:, None] + r) * np.exp(lp - m)
+    s0 = np.sum(wt, axis=1)
+    log_z1 = m[:, 0] + np.log(np.maximum(s0, 1e-300))
+    er = np.sum(wt * r, axis=1) / np.maximum(s0, 1e-300)
+    return log_z1, er
+
+
+def _solve_truncated_steiner_params(
+    R_c: np.ndarray,
+    b0: float,
+    W_c: np.ndarray,
+    h_c: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Compute per-cell (surf_eta_c, surf_off_c) for the truncated 2D Steiner shell.
+
+    Unanchored cells (h_c <= 0) keep exact untruncated eta = 1 / b0 and offset _SURFACE_OFFSET.
+    Anchored cells (h_c > 0) solve the constrained non-negative MLE eta >= 0 matching the median
+    shell mean E_{p_1(eta)}[r] = m_1(b0) via _STEINER_BISECT_STEPS bisection steps in dimensionless
+    u = eta * b0 in [0, 1] (yielding exact eta == 0 when flat), and set per-cell offset
+    _SURFACE_OFFSET + ln(Z_0(b0) / Z_1(eta)) with exact closed-form Z_0(b0) / (2*pi) = b0 * (R + b0).
+    """
+    bv = max(float(b0), 1e-4)
+    eta0 = 1.0 / bv
+    eta_c = np.full(R_c.shape[0], eta0, dtype=np.float64)
+    off_c = np.full(R_c.shape[0], _SURFACE_OFFSET, dtype=np.float64)
+    act = np.flatnonzero(h_c > 0.0)
+    if act.size == 0:
+        return eta_c, off_c
+    Rm = np.array([float(np.median(R_c[act]))], dtype=np.float64)
+    Wm = np.array([float(np.median(W_c[act]))], dtype=np.float64)
+    hm = np.array([float(np.median(h_c[act]))], dtype=np.float64)
+    m1 = bv * (1.0 + bv / max(float(Rm[0]) + bv, 1e-4))
+    _, er_u = _truncated_steiner_moments(Rm, Wm, hm, 0.0)
+    if float(er_u[0]) <= m1:
+        eta = 0.0
+    else:
+        _, er_0 = _truncated_steiner_moments(Rm, Wm, hm, eta0)
+        if float(er_0[0]) >= m1:
+            eta = eta0
+        else:
+            lo_u, hi_u = 0.0, 1.0
+            for _ in range(_STEINER_BISECT_STEPS):
+                mid_u = 0.5 * (lo_u + hi_u)
+                _, er_m = _truncated_steiner_moments(Rm, Wm, hm, mid_u * eta0)
+                if float(er_m[0]) > m1:
+                    lo_u = mid_u
+                else:
+                    hi_u = mid_u
+            eta = 0.5 * (lo_u + hi_u) * eta0
+    eta_c[act] = eta
+    for start in range(0, act.size, _STEINER_CHUNK):
+        idx = act[start:start + _STEINER_CHUNK]
+        Ra = R_c[idx]
+        lz1, _ = _truncated_steiner_moments(Ra, W_c[idx], h_c[idx], eta)
+        lz0 = np.log(np.maximum(bv * (Ra + bv), 1e-300))
+        off_c[idx] = _SURFACE_OFFSET + (lz0 - lz1)
+    return eta_c, off_c
+
+def _build_clipped_nuclear_hulls(
+    pts2_n: np.ndarray,
+    prior_c: np.ndarray,
+    n_pr: int,
+    nt: int,
+    kernels=None,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Build per-nucleus 2D convex hulls and invalidate any hull containing a foreign nuclear anchor."""
+    if n_pr <= 0 or pts2_n.shape[0] == 0:
+        return (np.zeros(1, dtype=np.int64), np.empty(0, dtype=np.float64),
+                np.empty(0, dtype=np.float64), np.empty(0, dtype=np.bool_))
+    kmod = kernels if kernels is not None else (_cpp_mod if _cpp_mod is not None else _ref_mod)
+    pos = prior_c > 0
+    if not np.any(pos):
+        return (np.zeros(n_pr + 1, dtype=np.int64), np.empty(0, dtype=np.float64),
+                np.empty(0, dtype=np.float64), np.zeros(n_pr, dtype=np.bool_))
+    ap_idx = np.nonzero(pos)[0]
+    ap_c = (prior_c[ap_idx] - 1).astype(np.int64)
+    ord_a = np.argsort(ap_c, kind="mergesort")
+    ap_idx = ap_idx[ord_a]; ap_c = ap_c[ord_a]
+    anc_x = np.ascontiguousarray(pts2_n[ap_idx, 0], dtype=np.float64)
+    anc_y = np.ascontiguousarray(pts2_n[ap_idx, 1], dtype=np.float64)
+    nuc_ip = np.searchsorted(ap_c, np.arange(n_pr + 1, dtype=np.int64)).astype(np.int64)
+    hip, hx, hy, hcx, hcy, hrad, hval = kmod.build_convex_hulls_2d(anc_x, anc_y, nuc_ip, n_pr, nt)
+    if n_pr >= 2 and np.any(hval):
+        rmax_all = float(np.max(hrad))
+        if rmax_all > 0.0:
+            cen = np.column_stack([hcx, hcy])
+            cen_t = cKDTree(cen)
+            # Exact symmetric overlap query: d(i, j) <= r_i + r_j with r_i >= r_j implies d(i, j) <= 2 * r_i.
+            # Querying only 2 * r_i keeps neighbor lists O(C) even when an outlier nucleus spans the slide.
+            nbr_lists = cen_t.query_ball_point(cen, 2.0 * hrad + 1e-9, workers=nt)
+            ii_parts: list[np.ndarray] = []
+            jj_parts: list[np.ndarray] = []
+            for i_c in range(n_pr):
+                lst = nbr_lists[i_c]
+                if len(lst) <= 1:
+                    continue
+                js = np.asarray(lst, dtype=np.int32)
+                ri = hrad[i_c]
+                keep = (hrad[js] < ri) | ((hrad[js] == ri) & (js > i_c))
+                if not np.any(keep):
+                    continue
+                js = js[keep]
+                dx_c = hcx[js] - hcx[i_c]
+                dy_c = hcy[js] - hcy[i_c]
+                rsum = ri + hrad[js] + 1e-9
+                ov = (dx_c * dx_c + dy_c * dy_c) <= (rsum * rsum)
+                if np.any(ov):
+                    js = js[ov]
+                    ii_parts.append(np.full(js.size, i_c, dtype=np.int32))
+                    jj_parts.append(js)
+            if ii_parts:
+                ii_all = np.concatenate(ii_parts)
+                jj_all = np.concatenate(jj_parts)
+                row_e = np.concatenate([ii_all, jj_all])
+                col_e = np.concatenate([jj_all, ii_all])
+                ord_e = np.lexsort((col_e, row_e))
+                row_e = row_e[ord_e]
+                nb_idx = col_e[ord_e].astype(np.int32, copy=False)
+                nb_ip = np.searchsorted(row_e, np.arange(n_pr + 1, dtype=np.int32)).astype(np.int64)
+            else:
+                nb_ip = np.zeros(n_pr + 1, dtype=np.int64)
+                nb_idx = np.empty(0, dtype=np.int32)
+            hval = kmod.validate_convex_hulls_2d(hip, hx, hy, hrad, hval, anc_x, anc_y, nuc_ip, nb_ip, nb_idx, n_pr, nt)
+    return hip, hx, hy, hval
 
 
 def _compute_local_prior_dm_z(
@@ -781,11 +1081,17 @@ def _compute_gene_reliability(
 ) -> np.ndarray:
     """Data-derived per-gene reliability beta_g in [0, 1] with zero tuning constants.
 
-    Combines exact Bayesian cell-type information gain ``1 - exp(-I_g)`` where
-    ``I_g = KL(P(type | g) || P(type))`` with the positive-part James-Stein shrinkage
-    factor ``max(0, 1 - (C_act - 1) / T_g)`` on the per-gene Pearson chi-square
-    statistic ``T_g`` across active cells (handles ``K_types = 1`` and within-type
-    variation continuously).
+    Replaces the plug-in ``max(1 - exp(-I_g), JS)`` estimator (which inflated rare
+    singleton/negative-control probes via ``1 / n_c`` variance in Pearson ``T_g`` and
+    unpenalized KL) with the exact Dirichlet-Multinomial spike-and-slab posterior
+    probability ``w_g = P(H_1 | C_{:,g})`` comparing ``H_1: DM(N_g, K * pi)`` (unit-mean
+    one-pseudocount-per-type concentration) against ``H_0: Multinomial(N_g, pi)``,
+    multiplied for ``K > 1`` by the prevalence-invariant contraharmonic depletion exclusivity
+    ``sum_k pi_k d_{k,g}^2 / sum_k pi_k d_{k,g}`` where ``d_{k,g} = max(0, 1 - P(type=k | g) / pi_k)``
+    is the per-type depletion (contraharmonic mean of depletion, in [0, 1]). For ``K = 1``, uses the
+    matching sparse cell-level DM Bayes factor ``DM(N_g, C * pi_cell)`` vs
+    ``Multinomial(N_g, pi_cell)``. A continuous ramp ``clip(N_g - 1, 0, 1)`` zeroes genes
+    with ``<= 1`` effective transcript (zero degrees of freedom for overdispersion).
     """
     n_genes = X_cg.shape[1]
     if n_genes <= 1 or s_gene <= 1e-6:
@@ -797,26 +1103,43 @@ def _compute_gene_reliability(
 
     qg = q_type[idx_g]
     ng = cell_mass[idx_g]
-    pi_k = qg.sum(axis=0)
-    pi_k = pi_k / max(float(pi_k.sum()), _EPS)
-    p_mix = np.maximum(pi_k @ phi_type, 1e-300)
-    r_kg = (pi_k[:, None] * phi_type) / p_mix[None, :]
-    log_ratio = np.log(np.maximum(r_kg, 1e-300)) - np.log(np.maximum(pi_k[:, None], 1e-300))
-    info_g = np.maximum(np.sum(np.where(r_kg > 0.0, r_kg * log_ratio, 0.0), axis=0), 0.0)
-    b_kl = 1.0 - np.exp(-info_g)
-
     Xg = X_cg[idx_g]
-    tot = float(ng.sum())
-    col_sum = np.asarray(Xg.sum(axis=0)).ravel()
-    p_emp = col_sum / max(tot, 1.0)
-    Xg_sq = Xg.copy()
-    Xg_sq.data = Xg_sq.data * Xg_sq.data
-    col_ss = np.asarray(Xg_sq.multiply((1.0 / np.maximum(ng, 1.0))[:, None]).sum(axis=0)).ravel()
-    t_g = np.where(col_sum > 0.0, np.maximum(col_ss / np.maximum(p_emp, 1e-300) - tot * p_emp, 0.0), 0.0)
-    df0 = max(float(c_act - 1), 1.0)
-    b_js = np.clip(1.0 - df0 / np.maximum(t_g, _EPS), 0.0, 1.0)
-    return np.ascontiguousarray(np.maximum(b_kl, b_js), dtype=np.float64)
+    k_types = phi_type.shape[0]
+    c_kg = np.asarray(qg.T @ Xg, dtype=np.float64)
+    n_g = c_kg.sum(axis=0)
+    m_k = c_kg.sum(axis=1)
+    m_tot = max(float(m_k.sum()), _EPS)
+    dof_w = np.clip(n_g - 1.0, 0.0, 1.0)
 
+    if k_types > 1:
+        pi_k = np.maximum(m_k / m_tot, _EPS)
+        pi_k /= np.sum(pi_k)
+        a_t = float(k_types)
+        ap = a_t * pi_k[:, None]
+        ln_bf_t = (
+            float(gammaln(a_t))
+            - gammaln(a_t + n_g)
+            + np.sum(gammaln(ap + c_kg) - gammaln(ap) - c_kg * np.log(pi_k[:, None]), axis=0)
+        )
+        w_t = dof_w / (1.0 + np.exp(-np.clip(ln_bf_t, -50.0, 50.0)))
+        r_kg = c_kg / np.maximum(n_g[None, :], _EPS)
+        dep_kg = np.maximum(0.0, 1.0 - r_kg / pi_k[:, None])
+        dep_num = np.sum(pi_k[:, None] * (dep_kg * dep_kg), axis=0)
+        dep_den = np.sum(pi_k[:, None] * dep_kg, axis=0)
+        excl = np.where(dep_den > _EPS, dep_num / np.maximum(dep_den, _EPS), 0.0)
+        return np.ascontiguousarray(np.clip(excl, 0.0, 1.0) * w_t, dtype=np.float64)
+
+    # K = 1: exact sparse cell-level DM Bayes factor (only nonzero entries contribute).
+    pi_c = np.maximum(ng / m_tot, _EPS)
+    pi_c /= np.sum(pi_c)
+    a_c = float(c_act)
+    ap_c = a_c * pi_c
+    Xg_coo = Xg.tocoo()
+    rows, cols, vals = Xg_coo.row, Xg_coo.col, Xg_coo.data
+    contrib = gammaln(ap_c[rows] + vals) - gammaln(ap_c[rows]) - vals * np.log(pi_c[rows])
+    ln_bf_c = float(gammaln(a_c)) - gammaln(a_c + n_g) + np.bincount(cols, weights=contrib, minlength=n_genes)
+    w_c = dof_w / (1.0 + np.exp(-np.clip(ln_bf_c, -50.0, 50.0)))
+    return np.ascontiguousarray(w_c, dtype=np.float64)
 
 def _update_cell_gene_norms(
     X: sp.csr_matrix,
@@ -1095,12 +1418,16 @@ def _segment_single(
         mx2 = np.bincount(inv_p2, weights=ws[pr_pos2] * xn[pr_pos2], minlength=n_pr) / np.maximum(w_pr_2d, _EPS)
         my2 = np.bincount(inv_p2, weights=ws[pr_pos2] * yn[pr_pos2], minlength=n_pr) / np.maximum(w_pr_2d, _EPS)
         r_nuc_2d = max(float(np.median(np.hypot(xn[pr_pos2] - mx2[inv_p2], yn[pr_pos2] - my2[inv_p2]))), 0.5)
+        r2_pt2 = (xn[pr_pos2] - mx2[inv_p2]) ** 2 + (yn[pr_pos2] - my2[inv_p2]) ** 2
+        r2_c = np.bincount(inv_p2, weights=ws[pr_pos2] * r2_pt2, minlength=n_pr) / np.maximum(w_pr_2d, _EPS)
+        r_outer_pr = np.sqrt(2.0 * np.maximum(r2_c, 0.25))
         scale_est = max(0.85 * w_tot, w_pr_tot2) / max(w_pr_tot2, _EPS)
         m_cell_est = float(np.median(w_pr_2d)) * scale_est
     else:
         pr_pos2 = np.empty(0, dtype=np.int64)
         w_pr_2d = np.empty(0, dtype=np.float64)
         r_nuc_2d = 0.0
+        r_outer_pr = np.empty(0, dtype=np.float64)
         h_pre = _estimate_correlation_radius(pts2_n, gs, p_global, log_lam2_s, 0.0, nt)
         m_cell_est = max(100.0, math.pi * h_pre * h_pre * lam_ref)
 
@@ -1232,9 +1559,12 @@ def _segment_single(
         s_pr_gene = _sigmoid_clamped(0.5 * (max(0.0, z_pr_dm) ** 2 - z_crit ** 2))
         s_pr_ev = float(np.sum(w_pr_2d * s_pr_ev_c) / max(w_pr_tot2, _EPS))
         hi_mask = log_lam2_s[m_idx] >= float(np.median(log_lam2_s[m_idx]))
-        hi_pk = m_idx[hi_mask] if np.any(hi_mask) else m_idx
-        d_m_pr, _ = pr_tree2.query(pts2_n[hi_pk], k=1, workers=nt)
-        f_cov = float(np.mean(d_m_pr <= max(2.0 * r_nuc_2d, 1.0)))
+        hi_idx = np.nonzero(hi_mask)[0] if np.any(hi_mask) else np.arange(n_m)
+        d_m_pr, _ = pr_tree2.query(pts2_n[m_idx[hi_idx]], k=1, workers=nt)
+        cov_hi = (d_m_pr <= max(2.0 * r_nuc_2d, 1.0)).astype(np.float64)
+        sw_hi = s_loc_m[hi_idx]
+        sw_sum = float(np.sum(sw_hi))
+        f_cov = float(np.sum(cov_hi * sw_hi) / sw_sum) if sw_sum > _EPS else float(np.mean(cov_hi))
         if s_pr_gene > s_gene and s_pr_ev > 1e-6:
             s_gene = max(s_gene, s_pr_ev * s_pr_gene * s_gene_glob)
             rho_knn = s_gene * rho_raw
@@ -1264,11 +1594,20 @@ def _segment_single(
             cz_p = np.bincount(inv_p, weights=wp * zn[pos], minlength=n_pr) / np.maximum(w_sum_p, _EPS)
             var_xy_in = 0.5 * float(np.sum(wp * ((xn[pos] - cx_p[inv_p]) ** 2 + (yn[pos] - cy_p[inv_p]) ** 2))) / max(w_p_tot, _EPS)
             var_z_in = float(np.sum(wp * (zn[pos] - cz_p[inv_p]) ** 2)) / max(w_p_tot, _EPS)
-            _, cnn = cKDTree(np.column_stack([cx_p, cy_p])).query(np.column_stack([cx_p, cy_p]), k=2, workers=nt)
-            nbr_p = np.where(cnn[:, 0] == np.arange(n_pr, dtype=cnn.dtype), cnn[:, 1], cnn[:, 0])
-            dz_nbr = cz_p - cz_p[nbr_p]
-            var_z_b = 0.5 * float(np.mean(dz_nbr * dz_nbr))
-            icc_z = var_z_b / max(var_z_b + var_z_in, _EPS)
+            vx_p = 0.5 * np.bincount(inv_p, weights=wp * ((xn[pos] - cx_p[inv_p]) ** 2 + (yn[pos] - cy_p[inv_p]) ** 2), minlength=n_pr) / np.maximum(w_sum_p, _EPS)
+            k_ov = min(_K_DENS, n_pr - 1)
+            dxy_p, cnn = cKDTree(np.column_stack([cx_p, cy_p])).query(np.column_stack([cx_p, cy_p]), k=k_ov + 1, workers=nt)
+            if k_ov == 1:
+                dxy_p = dxy_p.reshape(n_pr, -1); cnn = cnn.reshape(n_pr, -1)
+            is_self = cnn == np.arange(n_pr, dtype=cnn.dtype)[:, None]
+            w_ov = np.where(is_self, 0.0, np.exp(-0.5 * (dxy_p * dxy_p) / np.maximum(vx_p[:, None] + vx_p[cnn], _EPS)))
+            dz_nbr = cz_p[:, None] - cz_p[cnn]
+            ev_w = s_pr_ev_c if s_pr_ev_c.size == n_pr else np.ones(n_pr, dtype=np.float64)
+            k_pair = ev_w[:, None] * ev_w[cnn] * w_ov
+            kp_sum = float(np.sum(k_pair))
+            f_ov_z = min(kp_sum / max(float(np.sum(ev_w * ev_w)), _EPS), 1.0)
+            var_z_b = (0.5 * float(np.sum(k_pair * dz_nbr * dz_nbr)) / kp_sum) if kp_sum > _EPS else 0.0
+            icc_z = f_ov_z * (var_z_b / max(var_z_b + var_z_in, _EPS))
             if var_z_in > _EPS and var_xy_in > _EPS:
                 w_z_pr_n = icc_z * math.sqrt(var_xy_in / var_z_in)
 
@@ -1305,10 +1644,12 @@ def _segment_single(
         nn_m = np.ascontiguousarray(nn_m, dtype=np.int64)
         h_kde = max(float(np.median(d_m[:, k_d])), 1e-6)
         _, log_lam_s = kernels.compute_density_and_smooth(d_m, nn_m, ws, k_d, h_kde, nt)
+        d2_kd_pre = d2_n[:, k_d].copy() if n_pr > 0 else None
         del d2_n, nn2
     else:
         coords = np.ascontiguousarray(np.column_stack([xn, yn]), dtype=np.float64)
         d_m, nn_m, h_kde, log_lam_s = d2_n, nn2, 1.0, log_lam2_s
+        d2_kd_pre = d2_n[:, k_d] if n_pr > 0 else None
     del dx_g, dy_g, r2_all
 
     dim = coords.shape[1]
@@ -1452,6 +1793,7 @@ def _segment_single(
         s_eff_i = 1.0 - (1.0 - s_loc_i) * (1.0 - np.minimum(0.999999, s_pr_ev_c[anc_c0 - 1] * (0.5 + 0.5 * kappa_prior) * env_pr))
     else:
         s_eff_i = s_loc_i
+    anc_c0_save = anc_c0 if (n_pr > 0 and kappa_prior > 1e-6) else None
     del anc_d0, anc_c0
     bf_gate_i = np.ascontiguousarray(
         np.minimum(0.0, np.log(np.maximum(s_eff_i, _EPS) / np.maximum(1.0 - s_eff_i, _EPS))),
@@ -1517,6 +1859,47 @@ def _segment_single(
     empty_2d = np.empty((1, 1), dtype=np.float64)
     eye_d = np.eye(dim, dtype=np.float64)
 
+    r_outer_glob = math.sqrt(2.0) * max(r_nuc_2d, 0.5)
+    r_outer_c = np.full(n_cells, r_outer_glob, dtype=np.float64)
+    if n_pr > 0:
+        r_outer_c[:n_pr] = r_outer_pr
+    pts2_use = coords if dim == 2 else np.ascontiguousarray(coords[:, :2], dtype=np.float64)
+    annulus_W_med = 0.0
+    annulus_g_med = 0.0
+    surf_w_c = np.zeros(n_cells, dtype=np.float64)
+    surf_tau_c = np.zeros(n_cells, dtype=np.float64)
+    if n_pr > 0 and kappa_prior > 1e-6:
+        W_pr, g_loc = _compute_local_annulus_reach(
+            pts2_use, prior_c, s_eff_i, mx2, my2, k_d, n_pr, nt,
+            d_kd_pre=d2_kd_pre, anc_c0=anc_c0_save,
+            unanc_xy=(pts2_use[pk_seeds] if pk_seeds.size > 0 else None),
+        )
+        annulus_W_med = float(np.median(W_pr)) * float(r0_diag)
+        g_med = float(np.median(g_loc))
+        annulus_g_med = g_med * float(r0_diag)
+        if g_med > 0.0:
+            surf_w_c[:n_pr] = W_pr
+            surf_tau_c[:n_pr] = np.maximum(g_loc * math.sqrt(0.5 * math.pi), 1e-4)
+    sigma_surf_init = float(sigma_surf_0)
+    del anc_c0_save, d2_kd_pre
+    h_ip = np.zeros(1, dtype=np.int64); h_x = np.empty(0, dtype=np.float64)
+    h_y = np.empty(0, dtype=np.float64); h_val = np.empty(0, dtype=np.bool_)
+    dz_empty = np.empty((1, 1), dtype=np.float64)
+    def _apply_hull_d_surf() -> None:
+        if n_pr <= 0 or not np.any(h_val):
+            return
+        if dim == 3:
+            dz_mat = np.zeros((n, k_cand), dtype=np.float64)
+            vm = (cand >= 1) & (cand <= n_pr)
+            if np.any(vm):
+                ri, si = np.nonzero(vm)
+                dz_mat[ri, si] = np.abs(coords[ri, 2] - mu_pr[cand[ri, si] - 1, 2])
+            kernels.compute_hull_d_surf(pts2_use, cand, d_surf, has_surf, True, dz_mat, h_ip, h_x, h_y, h_val, n_pr, nt)
+        else:
+            kernels.compute_hull_d_surf(pts2_use, cand, d_surf, has_surf, False, dz_empty, h_ip, h_x, h_y, h_val, n_pr, nt)
+    if n_pr > 0:
+        h_ip, h_x, h_y, h_val = _build_clipped_nuclear_hulls(pts2_use, prior_c, n_pr, nt, kernels)
+        _apply_hull_d_surf()
     damp = 1.0
     n_osc = 0
     prev_flip = 1.0
@@ -1524,9 +1907,13 @@ def _segment_single(
         n_outer_done = it + 1
 
         if it >= 1 and n_cells > k_cand:
-            cand, d_surf, has_surf, Pfg = kernels.refresh_candidates_from_knn(
+            cand_new, d_surf, has_surf, Pfg = kernels.refresh_candidates_from_knn(
                 nn_m, d_m, cand, d_surf, has_surf, Pfg, prior_c, active, nt
             )
+            cand_changed = not np.array_equal(cand_new, cand)
+            cand = cand_new
+            if cand_changed:
+                _apply_hull_d_surf()
 
         m_nuc_c, m_cyto_c, mu_pos, prec_pos, logdet_pos = kernels.accumulate_moments_and_gaussians(
             coords, ws, prior_c, cand, Pfg, mu_init, sigma_iso, kappa_prior,
@@ -1634,7 +2021,8 @@ def _segment_single(
             mu_pos, prec_pos, logdet_pos, logdet_ref,
             indptr, indices, data, m_nuc_c, m_cyto_c, cell_z_n, cell_z_c,
             q_type, phi_type, m_nuc_g, m_cyto_g, p_bg,
-            alpha_within, use_gene, sigma_surf, kappa_prior, b_prior_bonus,
+            alpha_within, use_gene, *_solve_truncated_steiner_params(r_outer_c, sigma_surf, surf_w_c, surf_tau_c),
+            surf_w_c, surf_tau_c, kappa_prior, b_prior_bonus,
             log_lam_med, lam_bg_i, r_dens, bf_gate_i, 1.0 / float(k_d), p_avg, beta_g_vec, z_fg_n, z_fg_c, nt,
         )
 
@@ -1672,7 +2060,9 @@ def _segment_single(
                 cur_cid, cur_post = kernels.argmax_assign(cand, P0, Pfg, nt)
 
         if it >= 2 and not did_merge:
-            final_flip = float(np.mean(cur_cid != prev_cid))
+            fw = s_eff_i * ws
+            fden = float(np.sum(fw))
+            final_flip = (float(np.sum(fw[cur_cid != prev_cid])) / fden) if fden > 1.0 else float(np.mean(cur_cid != prev_cid))
             if it >= 3 and final_flip > prev_flip:
                 n_osc += 1
                 damp = 1.0 / (1.0 + float(n_osc))
@@ -1744,6 +2134,10 @@ def _segment_single(
         "r_dens": float(r_dens),
         "f_cov": float(f_cov),
         "kappa_prior": float(kappa_prior),
+        "sigma_surf_init": float(sigma_surf_init),
+        "sigma_surf_um": float(sigma_surf) * float(r0_diag),
+        "annulus_W_med": float(annulus_W_med),
+        "annulus_g_med": float(annulus_g_med),
         "alpha_knn": float(min(alpha_knn, 1e6)),
         "alpha_within": float(min(alpha_within, 1e6)),
         "pi_0": float(pi_0),

@@ -144,7 +144,8 @@ class CudaKernels:
         mu, prec, logdet, logdet_ref: float,
         indptr, indices, data, cell_mn, cell_mc, cell_zn, cell_zc,
         qtype, phitype, mnuc_g, mcyto_g, pbg,
-        alpha_within: float, use_gene: bool, sigma_surf: float,
+        alpha_within: float, use_gene: bool, surf_eta,
+        surf_off, surf_w, surf_tau,
         kappa_prior: float, b_prior_bonus: float, log_lam_med: float,
         lam_bg, r_dens: float, bf_gate, kde_smooth: float,
         pavg, beta_g, z_fg_n: float, z_fg_c: float,
@@ -156,7 +157,6 @@ class CudaKernels:
         n, k_cand = cand.shape
         n_genes = phitype.shape[1]
         eps = 1e-12
-        inv_sig = 1.0 / max(sigma_surf, 1e-4)
         t_lbg = torch.from_numpy(np.ascontiguousarray(lam_bg, dtype=np.float64)).to(dev)
         t_bfg = torch.from_numpy(np.ascontiguousarray(bf_gate, dtype=np.float64)).to(dev)
 
@@ -184,7 +184,15 @@ class CudaKernels:
         d2_mah = torch.einsum("nki,nkij,nkj->nk", dx, t_prec[c_idx], dx)
         term_mah = -0.5 * d2_mah - 0.25 * (t_ld[c_idx] - logdet_ref)
         if kappa_prior > 1e-6:
-            term_surf = 1.0 - t_ds * inv_sig
+            t_seta = torch.from_numpy(np.ascontiguousarray(surf_eta, dtype=np.float64)).to(dev)
+            t_soff = torch.from_numpy(np.ascontiguousarray(surf_off, dtype=np.float64)).to(dev)
+            t_sw = torch.from_numpy(np.ascontiguousarray(surf_w, dtype=np.float64)).to(dev)
+            t_stau = torch.from_numpy(np.ascontiguousarray(surf_tau, dtype=np.float64)).to(dev)
+            tau_i = t_stau[c_idx]
+            sp_x = (t_ds - t_sw[c_idx]) / torch.clamp(tau_i, min=1e-4)
+            sp_raw = torch.where(sp_x > 0.0, sp_x + torch.log1p(torch.exp(-sp_x.clamp(min=0.0))), torch.log1p(torch.exp(sp_x.clamp(max=0.0))))
+            sp_pen = torch.where(tau_i > 0.0, sp_raw, torch.zeros_like(sp_raw))
+            term_surf = (t_soff[c_idx] - t_ds * t_seta[c_idx]) - sp_pen
             term_spatial = torch.where(t_ds < 1e8, kappa_prior * term_surf + (1.0 - kappa_prior) * term_mah, term_mah)
         else:
             term_spatial = term_mah

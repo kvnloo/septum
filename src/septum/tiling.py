@@ -117,6 +117,8 @@ def segment_tiled(
     tiles_run = 0
     tiles_converged = 0
     total_outer = 0
+    _t_r0: list[float] = []; _t_sig: list[float] = []; _t_sig_um: list[float] = []
+    _t_sig_init: list[float] = []; _t_W: list[float] = []; _t_g: list[float] = []; _t_wz: list[float] = []
     backend_used = backend
 
     for ty in range(ny):
@@ -168,6 +170,20 @@ def segment_tiled(
             if diag_t.get("converged", False):
                 tiles_converged += 1
             total_outer += int(diag_t.get("n_outer", 0))
+            _r0_t = float(diag_t.get("r0", 0.0))
+            if _r0_t > 0.0:
+                _t_r0.append(_r0_t)
+            if "sigma_surf" in diag_t:
+                _s_t = float(diag_t["sigma_surf"]); _t_sig.append(_s_t)
+                if _r0_t > 0.0:
+                    _t_sig_um.append(_s_t * _r0_t)
+            if "sigma_surf_init" in diag_t:
+                _t_sig_init.append(float(diag_t["sigma_surf_init"]))
+            if "annulus_W_med" in diag_t and float(diag_t["annulus_W_med"]) > 0.0:
+                _t_W.append(float(diag_t["annulus_W_med"]))
+            if "annulus_g_med" in diag_t and float(diag_t["annulus_g_med"]) > 0.0:
+                _t_g.append(float(diag_t["annulus_g_med"]))
+            if "w_z" in diag_t: _t_wz.append(float(diag_t["w_z"]))
             backend_used = str(diag_t.get("backend", backend_used))
 
             # 1. Determine which unanchored cells are owned by this tile's core in O(n_tile)
@@ -258,5 +274,12 @@ def segment_tiled(
         "mean_outer": float(total_outer / max(tiles_run, 1)),
         "converged": bool(tiles_converged == tiles_run),
         "nan_count": int(np.sum(~np.isfinite(out_post))),
+        "r0": float(np.median(_t_r0)) if _t_r0 else 1.0,
+        "sigma_surf": float(np.median(_t_sig)) if _t_sig else 0.0,
+        "sigma_surf_um": float(np.median(_t_sig_um)) if _t_sig_um else 0.0,
+        "sigma_surf_init": float(np.median(_t_sig_init)) if _t_sig_init else 0.0,
+        "annulus_W_med": float(np.median(_t_W)) if _t_W else 0.0,
+        "annulus_g_med": float(np.median(_t_g)) if _t_g else 0.0,
+        "w_z": float(np.median(_t_wz)) if _t_wz else 0.0,
     }
     return out_cid, out_post, diag

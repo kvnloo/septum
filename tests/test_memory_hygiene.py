@@ -134,8 +134,17 @@ def test_chunked_paths_bit_exact_across_chunk_sizes(monkeypatch: pytest.MonkeyPa
         pr = None
     elif mode == "3d_prior":
         rng = np.random.default_rng(74)
+        for a_id, b_id in ((1, 2), (3, 4)):
+            ma, mb = pr == a_id, pr == b_id
+            x[mb] += float(np.mean(x[ma]) - np.mean(x[mb]))
+            y[mb] += float(np.mean(y[ma]) - np.mean(y[mb]))
         z = np.where(pr % 2 == 0, 2.0, 12.0) + rng.normal(0.0, 0.8, size=len(x))
     elif mode in ("dup_xy", "3d_dup_xy"):
+        if mode == "3d_dup_xy":
+            for a_id, b_id in ((1, 2), (3, 4)):
+                ma, mb = pr == a_id, pr == b_id
+                x[mb] += float(np.mean(x[ma]) - np.mean(x[mb]))
+                y[mb] += float(np.mean(y[ma]) - np.mean(y[mb]))
         x = np.round(x / 1.0) * 1.0
         y = np.round(y / 1.0) * 1.0
         if mode == "dup_xy":

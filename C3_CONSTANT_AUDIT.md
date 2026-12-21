@@ -1,4 +1,4 @@
-# SEPTUM v0.3.1 — C3 Constant-Cliff Audit
+# SEPTUM C3 Constant-Cliff Audit (v0.5.0)
 
 **Audited `src/` commit:** `6eed3928ec024fe57a11be962e92dfd4e28a88c3` (version `0.3.1` patch on `src/septum/solver.py` on top of `46da1ac`; deleted global paired-annulus literals `1.5`, `>= 3`, `>= 4`; reused `_K_ANC = 64` as the local prior DM neighbor count `_K_ANC_DM`, tracked below as a separate open `CLIFF/HEURISTIC` row -> **18** open rows; compiled C++20/OpenMP + reference + CUDA FP64 backends).
 
@@ -81,3 +81,99 @@ Classification rule: `CLIFF/HEURISTIC` if `null_fp > 0`, `max |delta acc| >= 0.0
 | `src/septum/_core.cpp`, `reference.py`, `cuda_backend.py` | `1e-4` (`0.0001`), `1e-12`, `1e-300`, `1e-10`, `1e-30` | `NUMERICAL` | Division-by-zero, `sigma_surf` floor (replacing `sigma_surf^2 >= 1e-8`), `log`, and Cholesky ridge/pivot guards. |
 | `src/septum/solver.py` | `0.1`, `10.0`, `0.25`, `0.999`, `0.999999`, `1e-5`, `1e-6`, `1e-3`, `0.005`, `50.0` | `NUMERICAL` | Compartment normalizer bounds, `var_size` floor, log-odds/probability stability clamps, `sigma_surf` floor, and sigmoid/eviction overflow guards. |
 | `src/septum/tiling.py` | `TARGET_CORE_TX` (`450000`), `HALO_FACTOR_R0` (`12`), `255` | `INFRA/TILE` | Tiling memory/core-size target, halo factor, and uint8 grid coordinate clamp. |
+
+---
+
+## Version 0.4.0 Delta Audit (self-computed `src/septum/` SHA-256 `6c40a7ea0c50adc8`)
+
+Version 0.4.0 adds a minimal surgical patch over `0.3.1` across `src/septum/`, retaining all untouched `0.3.1` stain-free and prior-concordance literals (`_K_ANC_DM = 64`, `_K_REG_TX = 20000.0`, `k_cap_frac = 0.15`, etc.) and using exact `d == 0` lexicographic deduplication only. Every newly added or modified non-infrastructure literal, plus all five computational sparsification thresholds, was swept (`0.5x / 2x`, or `0 / 2 ln 2` for `ln 2`) across 9 accuracy/background/depth targets (`S4_f1`, `S4_bg`, `S5_ari`, `D1_f1`, `D2_f1`, `D2_sf`, `hkidney_healthy`, `hlung_cancer`, and the 24x24 = 576-cell, 20-transcript/cell duplicate-free `low_depth_cyto_af` canary matching `gate_v040.json`) and 5 null suites (`pois`, `step`, `lat`, the flat-density 200k tile-50 gene checkerboard `chk50_s32`, and the prior-mode 40k fake-nucleus null `prior_pois_40k`; `35` total probes, `0` null false positives on all `35`).
+
+*Inert-probe note:* Excluding `base`, 30 of 34 perturbed probes move the output signature and 28 of 34 move at least one reported target (`refresh_evict_p__lo/hi` and `refresh_prot__lo/hi` are genuinely inert here even when the C++ extension is rebuilt per probe; `kde_min_p__lo/hi` also produce `0.0000` shift on the 9 targets).
+
+### Open `CLIFF/HEURISTIC` Count Reconciliation (`0.3.1 -> 0.4.0`)
+
+- **0.3.1 open count:** `18`
+- **Deleted (1):** `surface_offset = 1.0` (replaced by derived 2D Steiner-shell centering `1 + b / (R_{n,c} + b)` paired with the explicit `log2_offset` confinement normalization below).
+- **Added / promoted (2):**
+  1. `log2_offset = ln 2` (`0.693147`, `_core.cpp` / `reference.py` / `cuda_backend.py`) — `CLIFF/HEURISTIC` (`max |delta| = 0.0801`, `hi.s4_bg:-0.0801`, `null_fp = 0/0`). Although `ln 2 = softplus(0)` is the exact identity normalizing the logistic confinement term to `0` at `d = W_c`, it acts as an active `+0.693` nat interior operating-point offset selected among candidate confinement forms and is tracked openly here.
+  2. `sigma_surf_0 = 0.75` (`solver.py`, inherited from `0.3.1`) — promoted from `HARMLESS_FLAT` to `CLIFF/HEURISTIC` (`max |delta| = 0.0287`, `hi.hkh_f1:+0.0287`, `null_fp = 0/0`).
+- **Net open `CLIFF/HEURISTIC` count on `0.4.0`:** **`19`** (none closed as kept; `0` claimed provably irreducible). Note: the two derived, zero-constant data-driven quantities `W_c` and `h_c` also exceed `0.02` when artificially scaled by `0.5x / 2x` (reported separately below; counting those two derived multipliers as well would yield `21`).
+
+### 0.4.0 Perturbation Sweep Table (17 Swept Entries, 35 Probes, Uniform `0.02` Threshold)
+
+| Entry | Value | Max |d_orig| | Max |d_all| | Worst shift | Null FP (lo/hi, 5 nulls) | Low-depth cyto AF (lo/hi) | Classification |
+|---|---|---:|---:|---|---:|---|---|
+| `W_c_mult` | 1.0 (derived `W_c`) | 0.0920 | 0.0920 | `lo.d2_f1:-0.0920` | 0/0 | 0.947/0.977 | `DERIVED* (see note)` |
+| `_K_CAND` | 10 (existing) | 0.2461 | 0.2461 | `lo.s5_ari:-0.2461` | 0/0 | 0.960/0.960 | `CLIFF/HEURISTIC` |
+| `_K_REG_MAX` | 1024 | 0.0003 | 0.0004 | `lo.hkh_f1:-0.0004` | 0/0 | 0.960/0.960 | `HARMLESS_FLAT` |
+| `_W_PRIOR_SIG` | 0.15 | 0.0063 | 0.0063 | `hi.d2_f1:+0.0063` | 0/0 | 0.960/0.965 | `HARMLESS_FLAT` |
+| `a_np_cap_mult` | 1.0 (`A_nuc`) | 0.0062 | 0.0062 | `lo.s5_ari:+0.0062` | 0/0 | 0.960/0.960 | `HARMLESS_FLAT` |
+| `csr_pfg_min` | 1e-4 | 0.0036 | 0.0036 | `lo.d2_sf:-0.0036` | 0/0 | 0.961/0.960 | `HARMLESS_FLAT` |
+| `h_c_mult` | 1.0 (derived `h_c`) | 0.0418 | 0.0418 | `lo.s5_ari:-0.0418` | 0/0 | 0.956/0.961 | `DERIVED* (see note)` |
+| `kde_min_p` | 1e-4 | 0.0000 | 0.0000 | `lo.s5_ari:+0.0000` | 0/0 | 0.960/0.960 | `HARMLESS_FLAT` |
+| `lepski_k_min` | 12 | 0.0065 | 0.0065 | `hi.s5_ari:+0.0065` | 0/0 | 0.960/0.960 | `HARMLESS_FLAT` |
+| `log2_offset` | ln 2 (0.6931) | 0.0801 | 0.0801 | `hi.s4_bg:-0.0801` | 0/0 | 0.943/0.983 | `CLIFF/HEURISTIC` |
+| `p2_min_mass` | 5.0 | 0.0130 | 0.0130 | `hi.s5_ari:-0.0130` | 0/0 | 0.960/0.960 | `HARMLESS_FLAT` |
+| `r2_floor` | 0.25 | 0.0000 | 0.0069 | `hi.low_depth_cyto_af:-0.0069` | 0/0 | 0.960/0.953 | `HARMLESS_FLAT` |
+| `r_env_mult` | 1.5 | 0.0001 | 0.0003 | `lo.low_depth_cyto_af:-0.0003` | 0/0 | 0.960/0.961 | `HARMLESS_FLAT` |
+| `refresh_dom_p` | 0.25 | 0.0152 | 0.0152 | `lo.s5_ari:+0.0152` | 0/0 | 0.960/0.960 | `HARMLESS_FLAT` |
+| `refresh_evict_p` | 0.05 | 0.0000 | 0.0000 | `lo.s5_ari:+0.0000` | 0/0 | 0.960/0.960 | `HARMLESS_FLAT` |
+| `refresh_prot` | 0.2 | 0.0000 | 0.0000 | `lo.s5_ari:+0.0000` | 0/0 | 0.960/0.960 | `HARMLESS_FLAT` |
+| `sigma_surf_0` | 0.75 | 0.0243 | 0.0287 | `hi.hkh_f1:+0.0287` | 0/0 | 0.956/0.967 | `CLIFF/HEURISTIC` |
+
+### Other Added Literals (Not Algorithmic Knobs)
+
+- `1.5` (`2 * k_lim >= 3 * scales[-1]`, `solver.py`): final-scale inclusion factor for the dyadic Lepski sequence (`k_lim = min(n_pr, 1024)`).
+- `50.0`, `1e-4`, `1e-6`, `1e-9`, `1e-12`, `1e-18`: FP64 numerical overflow/underflow/collinearity guards.
+- `128`, `4096`: OpenMP parallel-loop dispatch thresholds (`INFRA/TILE`).
+---
+
+## Version 0.5.0 Delta Audit (self-computed `src/septum/` SHA-256 `0afdeb667714fe59`)
+
+Version `0.5.0` ships directly over `0.3.1` (`0.4.0` was held off PyPI). It deletes `0.4.0`'s `log2_offset = ln 2` and `+b/(R+b)` shift, restores `_SURFACE_OFFSET = 1.0`, adds exact truncated 2D Steiner-shell MLE normalization (`ln(Z_0(b_0) / Z_1(eta))`) using 3-segment 32-point Gauss-Legendre quadrature, propagates per-nucleus local spacing `g_loc` through the existing Lepski window, and partitions non-nuclear transcripts away from unanchored density peaks (`d_ac <= d_u`). All 23 added/touched/sparsification entries (47 total probes including `base`) were swept (`0.5x / 2x`) across 11 targets (`S4_f1`, `S4_bg`, `S5_ari`, `D1_f1`, `D2_f1`, `D2_sf`, `hkidney_healthy`, `hlung_cancer`, `low_depth_cyto_af`, `drop50_l12_f1`, and `drop50_l12_rawM`) and 5 null suites (`pois`, `step`, `lat`, `chk50_s32`, and `prior_pois_40k`). **Total null false positives: `0` across all `47` probes.**
+
+*Inert-probe note:* Excluding `base`, `35` of `46` perturbed probes move the diagnostic signature and `28` of `46` move at least one of the 11 targets. All five quadrature/bisection constants (`gl_order`, `steiner_left_h`, `steiner_right_h`, `steiner_exp_cut`, `steiner_bisect_steps`) plus `fden_min`, `kde_min_p`, `refresh_evict_p`, and `refresh_prot` produce `0.0000` shift on all 11 targets.
+
+### Open `CLIFF/HEURISTIC` Count Reconciliation (`0.3.1 -> 0.5.0`)
+
+- **0.3.1 open count:** `18` (includes `surface_offset = 1.0` and `_K_CAND = 10`).
+- **Deleted from held `0.4.0` (1):** `log2_offset = ln 2`.
+- **Retained from `0.3.1`:** `surface_offset = 1.0` (`max |delta| = 0.1467`, `hi.s4_bg:-0.1467`, `null_fp = 0/0`).
+- **Added / promoted vs. `0.3.1` (2):**
+  1. `sigma_surf_0 = 0.75` (`solver.py`, inherited from `0.3.1`) — promoted to `CLIFF/HEURISTIC` (`max |delta| = 0.0244`, `hi.hkh_f1:+0.0244`, `null_fp = 0/0`).
+  2. `a_np_cap_mult = 1.0` (`A_nuc` site-level non-nuclear area cap, `solver.py`) — promoted from `HARMLESS_FLAT` (`0.0062` in `0.4.0`) to `CLIFF/HEURISTIC` (`max |delta| = 0.0431`, `lo.s5_ari:-0.0431`, `null_fp = 0/0`).
+- **Net open `CLIFF/HEURISTIC` count on `0.5.0`:** **`20`** (up from `18` in `0.3.1` and `19` in held `0.4.0`; none closed as kept; `0` claimed provably irreducible). Artificially scaling the two zero-constant derived data-driven quantities `W_c` (`0.0506`) and `h_c` (`0.0628`) also exceeds `0.02`; counting those two derived multipliers yields `22`.
+
+### 0.5.0 Perturbation Sweep Table (23 Swept Entries, 47 Probes, Uniform `0.02` Threshold)
+
+| Entry | Value | Max |d_orig| | Max |d_all| | Worst shift | Null FP (lo/hi, 5 nulls) | Low-depth cyto AF (lo/hi) | Classification |
+|---|---|---:|---:|---|---:|---|---|
+| `W_c_mult` | 1.0 (derived `W_c`) | 0.0506 | 0.0506 | `lo.s5_ari:-0.0506` | 0/0 | 0.946/0.945 | `DERIVED* (see note)` |
+| `_K_CAND` | 10 (existing) | 0.3561 | 0.3561 | `lo.s5_ari:-0.3561` | 0/0 | 0.946/0.946 | `CLIFF/HEURISTIC` |
+| `_K_REG_MAX` | 1024 | 0.0002 | 0.0003 | `lo.hkh_f1:+0.0003` | 0/0 | 0.946/0.946 | `HARMLESS_FLAT` |
+| `_W_PRIOR_SIG` | 0.15 | 0.0020 | 0.0037 | `hi.drop50_l12_rawM:-0.0037` | 0/0 | 0.946/0.946 | `HARMLESS_FLAT` |
+| `a_np_cap_mult` | 1.0 (`A_nuc`) | 0.0431 | 0.0431 | `lo.s5_ari:-0.0431` | 0/0 | 0.946/0.946 | `CLIFF/HEURISTIC` |
+| `csr_pfg_min` | 1e-4 | 0.0036 | 0.0036 | `lo.d2_sf:-0.0036` | 0/0 | 0.946/0.946 | `HARMLESS_FLAT` |
+| `fden_min` | 1.0 | 0.0000 | 0.0000 | `lo.s4_f1:+0.0000` | 0/0 | 0.946/0.946 | `HARMLESS_FLAT` |
+| `gl_order` | 32 (16/64) | 0.0000 | 0.0000 | `lo.s4_f1:+0.0000` | 0/0 | 0.946/0.946 | `HARMLESS_FLAT` |
+| `h_c_mult` | 1.0 (derived `h_c`) | 0.0628 | 0.0628 | `lo.s5_ari:-0.0628` | 0/0 | 0.947/0.945 | `DERIVED* (see note)` |
+| `kde_min_p` | 1e-4 | 0.0000 | 0.0000 | `lo.s4_f1:+0.0000` | 0/0 | 0.946/0.946 | `HARMLESS_FLAT` |
+| `lepski_k_min` | 12 | 0.0119 | 0.0119 | `lo.s5_ari:-0.0119` | 0/0 | 0.946/0.946 | `HARMLESS_FLAT` |
+| `p2_min_mass` | 5.0 | 0.0004 | 0.0066 | `hi.drop50_l12_rawM:-0.0066` | 0/0 | 0.946/0.946 | `HARMLESS_FLAT` |
+| `r2_floor` | 0.25 | 0.0001 | 0.0010 | `lo.low_depth_cyto_af:-0.0010` | 0/0 | 0.945/0.946 | `HARMLESS_FLAT` |
+| `r_env_mult` | 1.5 | 0.0001 | 0.0001 | `lo.d2_f1:-0.0001` | 0/0 | 0.946/0.946 | `HARMLESS_FLAT` |
+| `refresh_dom_p` | 0.25 | 0.0065 | 0.0065 | `hi.s5_ari:-0.0065` | 0/0 | 0.946/0.946 | `HARMLESS_FLAT` |
+| `refresh_evict_p` | 0.05 | 0.0000 | 0.0000 | `lo.s4_f1:+0.0000` | 0/0 | 0.946/0.946 | `HARMLESS_FLAT` |
+| `refresh_prot` | 0.2 | 0.0000 | 0.0000 | `lo.s4_f1:+0.0000` | 0/0 | 0.946/0.946 | `HARMLESS_FLAT` |
+| `sigma_surf_0` | 0.75 | 0.0113 | 0.0244 | `hi.hkh_f1:+0.0244` | 0/0 | 0.944/0.948 | `CLIFF/HEURISTIC` |
+| `steiner_bisect_steps` | 32 (16/64) | 0.0000 | 0.0000 | `lo.s4_f1:+0.0000` | 0/0 | 0.946/0.946 | `HARMLESS_FLAT` |
+| `steiner_exp_cut` | 40.0 | 0.0000 | 0.0000 | `lo.s4_f1:+0.0000` | 0/0 | 0.946/0.946 | `HARMLESS_FLAT` |
+| `steiner_left_h` | 24.0 | 0.0000 | 0.0000 | `lo.s4_f1:+0.0000` | 0/0 | 0.946/0.946 | `HARMLESS_FLAT` |
+| `steiner_right_h` | 36.0 | 0.0000 | 0.0000 | `lo.s4_f1:+0.0000` | 0/0 | 0.946/0.946 | `HARMLESS_FLAT` |
+| `surface_offset` | 1.0 (restored) | 0.1467 | 0.1467 | `hi.s4_bg:-0.1467` | 0/0 | 0.943/0.987 | `CLIFF/HEURISTIC` |
+
+### Quadrature & Infrastructure Literals
+
+- `_GL_ORDER = 32` (exact Legendre-Gauss nodes/weights from `numpy.polynomial.legendre.leggauss`; 16/32/64-pt give `0.0000` shift on all 11 targets), `_STEINER_LEFT_H = 24.0`, `_STEINER_RIGHT_H = 36.0`, `_STEINER_EXP_CUT = 40.0`, `_STEINER_BISECT_STEPS = 32` (all `0.0000` shift).
+- `_STEINER_CHUNK = 8192` (`INFRA/TILE`: row-wise memory chunk capping temporary quadrature arrays to `~6 MB`; bit-exact vs. unchunked).
+- **Implicit structural comparators & reused roles (not counted as tunable scalar constants, tracked for follow-on sweep):** `d_ac <= d_u` is the exact equidistant `1:1` midpoint comparison between a nucleus centroid and the nearest unanchored peak (artificially introducing a scalar `d_ac <= k * d_u` at `0.5x / 2x` moves synthetic `M2` `W_med` from `1.555` to `0.000` / `2.22`). `_K_DENS` is reused as the neighbor count in overlap-weighted axial scaling `w_z` (already counted once above as an open cliff), and the Dirichlet-Multinomial concentration in `_compute_gene_reliability` is queued for full multi-fixture sweep in `v0.6.0`.
