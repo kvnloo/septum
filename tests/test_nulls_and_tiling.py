@@ -197,8 +197,117 @@ def test_seam_cell_disowned_by_both_tiles_is_kept_once(monkeypatch, has_prior):
     cid, post, diag = segment_tiled(x, y, g, None, prior, np.ones(len(x)), "cpu", 1, target_core_tx=1400)
     assert diag["n_tiles_grid"] == "2x1"
     assert diag["n_cells"] == 1
-    assert np.array_equal(np.flatnonzero(cid), np.flatnonzero(is_cell)[1:])
+    assert np.array_equal(np.flatnonzero(cid), np.flatnonzero(is_cell)[:-1])
     assert np.all(post[cid > 0] == 0.9) and np.all(post[cid == 0] == 0.8)
+
+
+@pytest.mark.parametrize("has_prior", [False, True])
+def test_single_tile_disowned_halo_proposal_is_not_promoted(monkeypatch, has_prior):
+    # Left tile proposes a seam-crossing cell whose centroid lies in the right tile, while the
+    # centroid-owning right tile calls those transcripts background. Must not be promoted.
+    bx, by = (v.ravel() for v in np.meshgrid(np.linspace(0.0, 100.0, 101), np.linspace(0.0, 50.0, 26)))
+    cx = np.concatenate([np.full(4, 49.6), np.full(16, 50.4)])
+    x = np.concatenate([bx, cx])
+    y = np.concatenate([by, np.full(20, 25.5)])
+    is_cell = np.arange(len(x)) >= len(bx)
+    g = np.where(is_cell, np.arange(len(x)) - len(bx) + 1, 0)
+    prior = np.where(np.arange(len(x)) == 0, 7, 0) if has_prior else None
+
+    def left_only_proposal(xt, yt, gt, *args, **kwargs):
+        if xt.min() < 10.0:
+            cid = np.where(gt > 0, -1 if has_prior else 1, 0)
+        else:
+            cid = np.zeros(len(xt), dtype=np.int64)
+        return cid, np.full(len(xt), 0.9), np.full(len(xt), 0.85), {"converged": True}
+
+    monkeypatch.setattr(tiling, "_estimate_global_scale", lambda *a: 5.0)
+    monkeypatch.setattr(tiling, "_segment_single", left_only_proposal)
+    cid, post, diag = segment_tiled(x, y, g, None, prior, np.ones(len(x)), "cpu", 1, target_core_tx=1400)
+    assert diag["n_tiles_grid"] == "2x1"
+    assert diag["n_cells"] == 0
+    assert np.all(cid == 0)
+    assert np.all(post == 0.85)
+
+
+def test_disowned_seam_candidates_sorted_largest_weight_first(monkeypatch):
+    # Tile 0 (left) disowns a smaller 20-tx proposal (g=1..20, centroid > 50); tile 1 (right)
+    # disowns a larger overlapping 55-tx proposal (g=1..55, centroid < 50). Largest-weight-first
+    # keeps the 55-tx proposal once and is invariant to mirroring left/right scan order.
+    bx, by = (v.ravel() for v in np.meshgrid(np.linspace(0.0, 100.0, 101), np.linspace(0.0, 50.0, 26)))
+    # g=1..9 at 49.6, g=10..20 at 50.4 (20-tx centroid > 50); g=21..55 at 49.6 (55-tx centroid < 50)
+    cx = np.concatenate([np.full(9, 49.6), np.full(11, 50.4), np.full(35, 49.6)])
+    x = np.concatenate([bx, cx])
+    y = np.concatenate([by, np.full(55, 25.5)])
+    is_cell = np.arange(len(x)) >= len(bx)
+    g = np.where(is_cell, np.arange(len(x)) - len(bx) + 1, 0)
+
+    def asymmetric_views(xt, yt, gt, *args, **kwargs):
+        is_small_side = bool(np.any(xt < 10.0)) if float(x[-1]) < 50.0 else bool(np.any(xt > 90.0))
+        if is_small_side:
+            cid = np.where((gt >= 1) & (gt <= 20), 1, 0)
+        else:
+            cid = np.where(gt >= 1, 1, 0)
+        return cid, np.full(len(xt), 0.9), np.full(len(xt), 0.8), {"converged": True}
+
+    monkeypatch.setattr(tiling, "_estimate_global_scale", lambda *a: 5.0)
+    monkeypatch.setattr(tiling, "_segment_single", asymmetric_views)
+    cid1, post1, diag1 = segment_tiled(x, y, g, None, None, np.ones(len(x)), "cpu", 1, target_core_tx=1400)
+    assert diag1["n_tiles_grid"] == "2x1"
+    assert diag1["n_cells"] == 1
+    assert np.array_equal(np.flatnonzero(cid1), np.flatnonzero(is_cell))
+
+    # Mirror x -> 100 - x so the 55-tx proposal comes from tile 0 and 20-tx from tile 1
+    x = 100.0 - x
+    cid2, post2, diag2 = segment_tiled(x, y, g, None, None, np.ones(len(x)), "cpu", 1, target_core_tx=1400)
+    assert diag2["n_tiles_grid"] == "2x1"
+    assert np.array_equal(cid1, cid2)
+    assert np.array_equal(post1, post2)
+
+
+def test_disowned_seam_candidate_respects_min_cell_mass(monkeypatch):
+    # Two mutually disowned proposals share 4 unclaimed transcripts (g=4..7) after owned cells
+    # claim g=1..3 and g=8..9. With unit weights, w_free = 4.0 clears > 0.5 of w_tot (7 and 6)
+    # but falls below min_cell_mass = 5.0 and must not be promoted. Doubling weights clears 5.0.
+    bx, by = (v.ravel() for v in np.meshgrid(np.linspace(0.0, 100.0, 101), np.linspace(0.0, 50.0, 26)))
+    # Owned left anchor (g=100, 10 tx at x=46), owned right anchor (g=200, 10 tx at x=54),
+    # g=1..3 at 50.4, g=4..7 (2 at 49.6, 2 at 50.4), g=8..9 at 49.6.
+    # D_L = g=1..7 (2 at 49.6, 5 at 50.4 -> centroid > 50); D_R = g=4..9 (4 at 49.6, 2 at 50.4 -> centroid < 50).
+    cx = np.concatenate([
+        np.full(10, 46.0), np.full(10, 54.0),
+        np.full(3, 50.4), np.array([49.6, 49.6, 50.4, 50.4]), np.full(2, 49.6),
+    ])
+    cg = np.concatenate([
+        np.full(10, 100), np.full(10, 200),
+        np.arange(1, 10),
+    ])
+    x = np.concatenate([bx, cx])
+    y = np.concatenate([by, np.full(len(cx), 25.5)])
+    g = np.concatenate([np.zeros(len(bx), dtype=np.int64), cg.astype(np.int64)])
+
+    def partial_overlap_views(xt, yt, gt, *args, **kwargs):
+        cid = np.zeros(len(xt), dtype=np.int64)
+        if xt.min() < 10.0:
+            cid[(gt == 100) | (gt == 8) | (gt == 9)] = 1
+            cid[(gt >= 1) & (gt <= 7)] = 2
+        else:
+            cid[(gt == 200) | ((gt >= 1) & (gt <= 3))] = 1
+            cid[(gt >= 4) & (gt <= 9)] = 2
+        return cid, np.full(len(xt), 0.9), np.full(len(xt), 0.8), {"converged": True}
+
+    monkeypatch.setattr(tiling, "_estimate_global_scale", lambda *a: 5.0)
+    monkeypatch.setattr(tiling, "_segment_single", partial_overlap_views)
+
+    cid_lo, post_lo, diag_lo = segment_tiled(x, y, g, None, None, np.ones(len(x)), "cpu", 1, target_core_tx=1400)
+    shared_mask = (g >= 4) & (g <= 7)
+    assert diag_lo["n_tiles_grid"] == "2x1"
+    assert diag_lo["n_cells"] == 2
+    assert np.all(cid_lo[shared_mask] == 0)
+    assert np.all(post_lo[shared_mask] == 0.8)
+
+    cid_hi, post_hi, diag_hi = segment_tiled(x, y, g, None, None, np.full(len(x), 2.0), "cpu", 1, target_core_tx=1400)
+    assert diag_hi["n_cells"] == 3
+    assert np.all(cid_hi[shared_mask] > 0)
+    assert np.all(post_hi[shared_mask] == 0.9)
 
 
 def test_unseen_null_shapes_exponential_ramp_and_step():

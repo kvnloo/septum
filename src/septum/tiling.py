@@ -15,9 +15,11 @@ transcript, using a four-level ownership priority:
   3 = core of a prior-backed cell (stitched by original global prior ID)
 
 Neighboring tiles segment a seam-crossing cell separately, so their centroids for it
-can fall on opposite sides of the seam and each tile leaves it to the other. Such
-cells are collected and kept after the last tile while most of their weight is
-still unclaimed.
+can fall on opposite sides of the seam and each tile leaves it to the other. After the
+last tile, mutually disowned proposals (overlapping on unclaimed transcripts across at
+least two tiles) are processed largest-weight first and kept on their unclaimed
+transcripts while strictly more than ``SEAM_UNCLAIMED_FRAC`` of their weight remains
+unclaimed and meets the solver's ``min_cell_mass``.
 """
 from __future__ import annotations
 
@@ -27,11 +29,12 @@ from typing import Any
 import numpy as np
 from scipy.spatial import cKDTree
 
-from .solver import _EPS, _segment_single
+from .solver import _EPS, _K_DENS, _segment_single
 
 TILE_TRIGGER_N = 1_500_000
 TARGET_CORE_TX = 450_000
 HALO_FACTOR_R0 = 12.0
+SEAM_UNCLAIMED_FRAC = 0.5
 
 
 def _estimate_global_scale(x: np.ndarray, y: np.ndarray, prior: np.ndarray | None, n_threads: int) -> float:
@@ -119,8 +122,8 @@ def segment_tiled(
     has_prior = pr_arr is not None and bool(np.any(pr_arr > 0))
     next_unanchored_id = (int(pr_arr.max()) + 1) if has_prior else 1
 
-    # Seam-crossing unanchored cells this tile left to a neighbor: (transcripts, posterior, is_core)
-    disowned: list[tuple[np.ndarray, np.ndarray, np.ndarray]] = []
+    # Seam-crossing unanchored cells left to a neighbor: (gi, pv, w_tot, mean_post, min_mass)
+    disowned: list[tuple[np.ndarray, np.ndarray, float, float, float]] = []
 
     tiles_run = 0
     tiles_converged = 0
@@ -211,11 +214,17 @@ def segment_tiled(
                 owned = in_x & in_y
                 left = ~owned & (np.bincount(inv_u, weights=is_core[un_mask], minlength=n_u) > 0)
                 if np.any(left):
-                    post_u, core_u = post_t[un_mask], is_core[un_mask]
+                    post_u = post_t[un_mask]
                     k = np.flatnonzero(left[inv_u])
                     k = k[np.argsort(inv_u[k], kind="mergesort")]
+                    min_mass_t = max(3.0, 0.5 * float(min(_K_DENS, max(sel.shape[0] - 1, 0))))
                     for m in np.split(k, np.flatnonzero(np.diff(inv_u[k])) + 1):
-                        disowned.append((sel_u[m], post_u[m], core_u[m]))
+                        gi = sel_u[m]
+                        pv = post_u[m]
+                        w_gi = w_arr[gi]
+                        w_tot = float(np.sum(w_gi))
+                        mean_post = float(np.dot(w_gi, pv)) / max(w_tot, _EPS)
+                        disowned.append((gi, pv, w_tot, mean_post, min_mass_t))
                 if np.any(owned):
                     n_own = int(np.sum(owned))
                     gid_by_u = np.zeros(n_u, dtype=np.int64)
@@ -266,15 +275,40 @@ def segment_tiled(
                     out_cid[gi[still_bg]] = 0
                     out_post[gi[still_bg]] = p0_t[bg_core][still_bg]
 
-    # 4. Keep each seam-crossing cell that every tile left to a neighbor. The first tile's version
-    #    claims the transcripts, so a second version of the same cell no longer holds a free majority.
-    for gi, pv, core in disowned:
-        free = out_prio[gi] == 0
-        if 2.0 * float(np.sum(w_arr[gi[free]])) > float(np.sum(w_arr[gi])):
-            out_cid[gi[free]] = next_unanchored_id
-            out_post[gi[free]] = pv[free]
-            out_prio[gi[free]] = np.where(core[free], 2, 1)
-            next_unanchored_id += 1
+    # 4. Keep each seam-crossing cell that at least two tiles left to a neighbor on overlapping
+    #    unclaimed transcripts, largest-weight first so ordering is scan-independent and asymmetric
+    #    overlaps cannot both pass the majority check.
+    if disowned:
+        candidates = []
+        for gi, pv, w_tot, mean_post, min_mass in disowned:
+            free = out_prio[gi] == 0
+            if not np.any(free):
+                continue
+            w_free = float(np.sum(w_arr[gi[free]]))
+            if w_free >= min_mass and w_free > SEAM_UNCLAIMED_FRAC * w_tot:
+                candidates.append((gi, pv, w_tot, mean_post, min_mass))
+        if len(candidates) >= 2:
+            u_gi, cnt_gi = np.unique(
+                np.concatenate([c[0][out_prio[c[0]] == 0] for c in candidates]),
+                return_counts=True,
+            )
+            multi_gi = u_gi[cnt_gi >= 2]
+            if multi_gi.size > 0:
+                candidates.sort(key=lambda c: (-c[2], -c[3], c[0].tolist(), (-c[1]).tolist()))
+                for gi, pv, w_tot, _mean_post, min_mass in candidates:
+                    free = out_prio[gi] == 0
+                    if not np.any(free):
+                        continue
+                    gi_free = gi[free]
+                    pos = np.searchsorted(multi_gi, gi_free)
+                    if not np.any((pos < multi_gi.size) & (multi_gi[np.minimum(pos, multi_gi.size - 1)] == gi_free)):
+                        continue
+                    w_free = float(np.sum(w_arr[gi_free]))
+                    if w_free >= min_mass and w_free > SEAM_UNCLAIMED_FRAC * w_tot:
+                        out_cid[gi_free] = next_unanchored_id
+                        out_post[gi_free] = pv[free]
+                        out_prio[gi_free] = 1
+                        next_unanchored_id += 1
 
     # Renumber final positive IDs compactly to 1..C_total in sorted ID order
     pos_all = out_cid > 0
