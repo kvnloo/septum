@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import numpy as np
+import pytest
 import septum
+from septum import tiling
 from septum.solver import _segment_single
 from septum.tiling import segment_tiled
 from conftest import canonicalize, make_two_type_fixture
@@ -139,6 +141,64 @@ def test_real_2x2_tiling_preserves_stainfree_and_prior_seam_cells():
     assert np.all((pp[cp == 0] >= 0.0) & (pp[cp == 0] <= 1.0))
     assert np.all((pt[ct == 0] >= 0.0) & (pt[ct == 0] <= 1.0))
     assert np.all(np.isfinite(pt)) and np.all(np.isfinite(pp))
+
+
+def test_tile_seams_do_not_drop_whole_cells():
+    # The cells at ix == 11 sit on a tile seam, so small differences between the two tiles'
+    # versions of a cell can put each centroid in the other tile's core.
+    rng = np.random.default_rng(13)
+    xs, ys, gs, yt, pr = [], [], [], [], []
+    for ix in range(23):
+        for iy in range(23):
+            rad = 4.8 * np.sqrt(rng.uniform(0, 1, 55))
+            ang = rng.uniform(0, 2 * np.pi, 55)
+            ct = (ix * 3 + iy) % 4
+            cid = ix * 23 + iy + 1
+            xs.append(4 + ix * 16 + rad * np.cos(ang))
+            ys.append(4 + iy * 16 + rad * np.sin(ang))
+            gs.append(rng.integers(ct * 10, (ct + 1) * 10, 55))
+            yt.append(np.full(55, cid))
+            pr.append(np.where((rad <= 2.6) & (ix != 11) & (iy != 11), cid, 0))
+    n_bg = 3500
+    xs.append(rng.uniform(0, 360, n_bg))
+    ys.append(rng.uniform(0, 360, n_bg))
+    gs.append(rng.integers(0, 40, n_bg))
+    yt.append(np.zeros(n_bg, dtype=np.int64))
+    pr.append(np.zeros(n_bg, dtype=np.int64))
+    x, y, g, y_true, prior = (np.concatenate(v) for v in (xs, ys, gs, yt, pr))
+    w = np.ones(len(x))
+    for pr_arr in (None, prior.astype(np.int64)):
+        cid, post, diag = segment_tiled(x, y, g.astype(np.int64), None, pr_arr, w, "cpu", 2, target_core_tx=7000)
+        assert diag["tiled"] is True
+        assigned = np.bincount(y_true, weights=cid > 0)[1:] / np.bincount(y_true)[1:]
+        assert assigned.min() > 0.5, np.flatnonzero(assigned <= 0.5) + 1
+        assert np.all((post >= 0.0) & (post <= 1.0))
+
+
+@pytest.mark.parametrize("has_prior", [False, True])
+def test_seam_cell_disowned_by_both_tiles_is_kept_once(monkeypatch, has_prior):
+    # Cell transcripts at x = 49.6 and 50.4 around the x = 50 seam. The left tile misses one left
+    # transcript and the right tile misses one right transcript, so each centroid crosses over.
+    bx, by = (v.ravel() for v in np.meshgrid(np.linspace(0.0, 100.0, 101), np.linspace(0.0, 50.0, 26)))
+    cx = np.repeat([49.6, 50.4], 10)
+    x = np.concatenate([bx, cx])
+    y = np.concatenate([by, np.full(20, 25.5)])
+    is_cell = np.arange(len(x)) >= len(bx)
+    g = np.where(is_cell, np.arange(len(x)) - len(bx) + 1, 0)
+    prior = np.where(np.arange(len(x)) == 0, 7, 0) if has_prior else None
+
+    def two_views(xt, yt, gt, *args, **kwargs):
+        missed = 1 if xt.min() < 10.0 else 20
+        cid = np.where((gt > 0) & (gt != missed), -1 if has_prior else 1, 0)
+        return cid, np.full(len(xt), 0.9), np.full(len(xt), 0.8), {"converged": True}
+
+    monkeypatch.setattr(tiling, "_estimate_global_scale", lambda *a: 5.0)
+    monkeypatch.setattr(tiling, "_segment_single", two_views)
+    cid, post, diag = segment_tiled(x, y, g, None, prior, np.ones(len(x)), "cpu", 1, target_core_tx=1400)
+    assert diag["n_tiles_grid"] == "2x1"
+    assert diag["n_cells"] == 1
+    assert np.array_equal(np.flatnonzero(cid), np.flatnonzero(is_cell)[1:])
+    assert np.all(post[cid > 0] == 0.9) and np.all(post[cid == 0] == 0.8)
 
 
 def test_unseen_null_shapes_exponential_ramp_and_step():

@@ -13,6 +13,11 @@ transcript, using a four-level ownership priority:
   1 = halo tail of an unanchored cell whose weighted centroid lies in a neighbor core
   2 = core of an unanchored cell whose weighted centroid lies in this tile's core
   3 = core of a prior-backed cell (stitched by original global prior ID)
+
+Neighboring tiles segment a seam-crossing cell separately, so their centroids for it
+can fall on opposite sides of the seam and each tile leaves it to the other. Such
+cells are collected and kept after the last tile while most of their weight is
+still unclaimed.
 """
 from __future__ import annotations
 
@@ -114,6 +119,9 @@ def segment_tiled(
     has_prior = pr_arr is not None and bool(np.any(pr_arr > 0))
     next_unanchored_id = (int(pr_arr.max()) + 1) if has_prior else 1
 
+    # Seam-crossing unanchored cells this tile left to a neighbor: (transcripts, posterior, is_core)
+    disowned: list[tuple[np.ndarray, np.ndarray, np.ndarray]] = []
+
     tiles_run = 0
     tiles_converged = 0
     total_outer = 0
@@ -201,6 +209,13 @@ def segment_tiled(
                 in_x = ((cx >= x0) | (tx == 0)) & ((cx < x1) | (tx == nx - 1))
                 in_y = ((cy >= y0) | (ty == 0)) & ((cy < y1) | (ty == ny - 1))
                 owned = in_x & in_y
+                left = ~owned & (np.bincount(inv_u, weights=is_core[un_mask], minlength=n_u) > 0)
+                if np.any(left):
+                    post_u, core_u = post_t[un_mask], is_core[un_mask]
+                    k = np.flatnonzero(left[inv_u])
+                    k = k[np.argsort(inv_u[k], kind="mergesort")]
+                    for m in np.split(k, np.flatnonzero(np.diff(inv_u[k])) + 1):
+                        disowned.append((sel_u[m], post_u[m], core_u[m]))
                 if np.any(owned):
                     n_own = int(np.sum(owned))
                     gid_by_u = np.zeros(n_u, dtype=np.int64)
@@ -250,6 +265,16 @@ def segment_tiled(
                 if np.any(still_bg):
                     out_cid[gi[still_bg]] = 0
                     out_post[gi[still_bg]] = p0_t[bg_core][still_bg]
+
+    # 4. Keep each seam-crossing cell that every tile left to a neighbor. The first tile's version
+    #    claims the transcripts, so a second version of the same cell no longer holds a free majority.
+    for gi, pv, core in disowned:
+        free = out_prio[gi] == 0
+        if 2.0 * float(np.sum(w_arr[gi[free]])) > float(np.sum(w_arr[gi])):
+            out_cid[gi[free]] = next_unanchored_id
+            out_post[gi[free]] = pv[free]
+            out_prio[gi[free]] = np.where(core[free], 2, 1)
+            next_unanchored_id += 1
 
     # Renumber final positive IDs compactly to 1..C_total in sorted ID order
     pos_all = out_cid > 0
