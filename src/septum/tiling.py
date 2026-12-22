@@ -222,8 +222,8 @@ def segment_tiled(
                         gi = sel_u[m]
                         pv = post_u[m]
                         w_gi = w_arr[gi]
-                        w_tot = float(np.sum(w_gi))
-                        mean_post = float(np.dot(w_gi, pv)) / max(w_tot, _EPS)
+                        w_tot = math.fsum(w_gi)
+                        mean_post = math.fsum(w_gi * pv) / max(w_tot, _EPS)
                         disowned.append((gi, pv, w_tot, mean_post, min_mass_t))
                 if np.any(owned):
                     n_own = int(np.sum(owned))
@@ -284,7 +284,7 @@ def segment_tiled(
             free = out_prio[gi] == 0
             if not np.any(free):
                 continue
-            w_free = float(np.sum(w_arr[gi[free]]))
+            w_free = math.fsum(w_arr[gi[free]])
             if w_free >= min_mass and w_free > SEAM_UNCLAIMED_FRAC * w_tot:
                 candidates.append((gi, pv, w_tot, mean_post, min_mass))
         if len(candidates) >= 2:
@@ -294,7 +294,21 @@ def segment_tiled(
             )
             multi_gi = u_gi[cnt_gi >= 2]
             if multi_gi.size > 0:
-                candidates.sort(key=lambda c: (-c[2], -c[3], c[0].tolist(), (-c[1]).tolist()))
+                def _candidate_key(c: tuple[np.ndarray, np.ndarray, float, float, float]) -> tuple[Any, ...]:
+                    gi, pv, w_tot, mean_post, _min_mass = c
+                    if z_arr is None:
+                        tx_key = sorted(
+                            (float(x_arr[i]), float(y_arr[i]), int(g_arr[i]), float(w_arr[i]), -float(p))
+                            for i, p in zip(gi, pv)
+                        )
+                    else:
+                        tx_key = sorted(
+                            (float(x_arr[i]), float(y_arr[i]), float(z_arr[i]), int(g_arr[i]), float(w_arr[i]), -float(p))
+                            for i, p in zip(gi, pv)
+                        )
+                    return (-w_tot, -mean_post, tx_key)
+
+                candidates.sort(key=_candidate_key)
                 for gi, pv, w_tot, _mean_post, min_mass in candidates:
                     free = out_prio[gi] == 0
                     if not np.any(free):
@@ -303,7 +317,7 @@ def segment_tiled(
                     pos = np.searchsorted(multi_gi, gi_free)
                     if not np.any((pos < multi_gi.size) & (multi_gi[np.minimum(pos, multi_gi.size - 1)] == gi_free)):
                         continue
-                    w_free = float(np.sum(w_arr[gi_free]))
+                    w_free = math.fsum(w_arr[gi_free])
                     if w_free >= min_mass and w_free > SEAM_UNCLAIMED_FRAC * w_tot:
                         out_cid[gi_free] = next_unanchored_id
                         out_post[gi_free] = pv[free]

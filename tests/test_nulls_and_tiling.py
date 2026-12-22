@@ -200,6 +200,18 @@ def test_seam_cell_disowned_by_both_tiles_is_kept_once(monkeypatch, has_prior):
     assert np.array_equal(np.flatnonzero(cid), np.flatnonzero(is_cell)[:-1])
     assert np.all(post[cid > 0] == 0.9) and np.all(post[cid == 0] == 0.8)
 
+    # Row-permutation invariance: reversing or shuffling input rows keeps the same winning proposal.
+    rng = np.random.default_rng(123)
+    for perm in (np.arange(len(x))[::-1], rng.permutation(len(x))):
+        pr_p = prior[perm] if prior is not None else None
+        cid_p, post_p, diag_p = segment_tiled(
+            x[perm], y[perm], g[perm], None, pr_p, np.ones(len(x)), "cpu", 1, target_core_tx=1400
+        )
+        assert diag_p["n_tiles_grid"] == "2x1"
+        assert diag_p["n_cells"] == 1
+        assert np.array_equal(cid_p, cid[perm])
+        assert np.array_equal(post_p, post[perm])
+
 
 @pytest.mark.parametrize("has_prior", [False, True])
 def test_single_tile_disowned_halo_proposal_is_not_promoted(monkeypatch, has_prior):
