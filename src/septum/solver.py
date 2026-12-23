@@ -1715,7 +1715,7 @@ def _segment_single(
             {"n_tx": n, "n_cells": 0, "backend": backend_used, "converged": True, "nan_count": 0},
         )
 
-    _, g_compact = np.unique(g_arr, return_inverse=True)
+    _, g_first, g_compact = np.unique(g_arr, return_index=True, return_inverse=True)
     g_compact = g_compact.astype(np.int32)
     n_genes = int(g_compact.max()) + 1
     g_freq = np.bincount(g_compact, weights=w_arr, minlength=n_genes)
@@ -1771,8 +1771,14 @@ def _segment_single(
     )
     # Exact duplicate rows may differ only in prior label; break those ties by geometry-canonical prior IDs.
     pr_key = _canonicalize_prior_ids(pr_arr, x_s, y_s, z_c, w_arr)[0] if has_prior else np.zeros(n, dtype=np.int32)
-    g_freq_r = np.round(g_freq, 10)
-    row_order = np.lexsort((w_arr, pr_key, g_mr2[g_compact], g_my[g_compact], g_mx[g_compact], g_freq_r[g_compact], z_c, y_s, x_s))
+    # Rank genes by signature once. Genes with equal signatures share a rank, so g_first (first input row)
+    # keeps each gene's rows adjacent for the coalescing pass below.
+    g_sig = np.stack((np.round(g_freq, 10), g_mx, g_my, g_mr2))
+    g_order = np.lexsort(g_sig[::-1])
+    g_new = np.any(g_sig[:, g_order[1:]] != g_sig[:, g_order[:-1]], axis=0)
+    g_rank = np.zeros(n_genes, dtype=np.int32)
+    g_rank[g_order[1:]] = np.cumsum(g_new)
+    row_order = np.lexsort((w_arr, g_first[g_compact], pr_key, g_rank[g_compact], z_c, y_s, x_s))
     xs = np.ascontiguousarray(x_s[row_order], dtype=np.float64)
     ys = np.ascontiguousarray(y_s[row_order], dtype=np.float64)
     if has_z_input:

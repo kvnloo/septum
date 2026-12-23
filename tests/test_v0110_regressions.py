@@ -116,6 +116,32 @@ def test_split_row_coalescing_continuous_and_binned_exact() -> None:
     assert np.array_equal(rp0.cell_id, rp37.cell_id[:n])
 
 
+def test_split_row_coalescing_single_occurrence_genes_sharing_one_spot() -> None:
+    """Genes seen once at the same spot have equal signatures; their split rows must still coalesce exactly."""
+    x, y, g, _, pr = _make_planted_cells(tx_per_cell=45, n_cells=16, n_genes=30, seed=102, box=90.0)
+    rng = np.random.default_rng(102)
+    twin = np.repeat(rng.choice(x.size, 120, replace=False), 2)
+    x, y, pr = np.r_[x, x[twin]], np.r_[y, y[twin]], np.r_[pr, pr[twin]]
+    g = np.r_[g, 30 + rng.permutation(twin.size)].astype(np.int32)
+    n = x.size
+    perm = rng.permutation(2 * n)
+    src = np.r_[np.arange(n), np.arange(n)][perm]
+    for step in (0.0, 1.0):
+        xb, yb = (np.round(x / step) * step, np.round(y / step) * step) if step else (x, y)
+        for prior in (None, pr):
+            r0 = septum.segment(xb, yb, g, prior_cell_id=prior, n_threads=2)
+            assert r0.n_cells > 0
+            for frac in (0.5, 0.3):
+                w = np.r_[np.full(n, frac), np.full(n, 1.0 - frac)][perm]
+                r = septum.segment(
+                    xb[src], yb[src], g[src], prior_cell_id=None if prior is None else prior[src],
+                    weights=w, n_threads=2,
+                )
+                assert np.array_equal(r.cell_id, r0.cell_id[src])
+                if frac == 0.5:  # halves re-sum without rounding, so the posterior is bit-identical too
+                    assert np.array_equal(r.posterior, r0.posterior[src])
+
+
 def test_huber_white_offdiag_sqrt4_scale_invariance_and_jittered_dups() -> None:
     """Exact sqrt(4*t_v2) O(nc^2)/O(ng^2) parity, uniform weight-scale invariance (w=0.03), and jittered dup rejection."""
     rng = np.random.default_rng(7)
