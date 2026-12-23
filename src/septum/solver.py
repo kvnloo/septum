@@ -1494,7 +1494,9 @@ def _segment_single(
         np.bincount(g_compact, weights=w_arr * (x_s * x_s + y_s * y_s), minlength=n_genes) * inv_gf / (span_xy * span_xy),
         10,
     )
-    row_order = np.lexsort((g_mr2[g_compact], g_my[g_compact], g_mx[g_compact], g_freq[g_compact], w_arr, z_c, y_s, x_s))
+    # Exact duplicate rows may differ only in prior label; break those ties by geometry-canonical prior IDs.
+    pr_key = _canonicalize_prior_ids(pr_arr, x_s, y_s, z_c, w_arr)[0] if has_prior else np.zeros(n, dtype=np.int32)
+    row_order = np.lexsort((pr_key, g_mr2[g_compact], g_my[g_compact], g_mx[g_compact], g_freq[g_compact], w_arr, z_c, y_s, x_s))
     xs = np.ascontiguousarray(x_s[row_order], dtype=np.float64)
     ys = np.ascontiguousarray(y_s[row_order], dtype=np.float64)
     if has_z_input:

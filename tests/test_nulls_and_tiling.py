@@ -95,6 +95,23 @@ def test_binned_duplicate_coords_row_permutation_invariance():
         assert np.array_equal(base, canonicalize(rp.cell_id[inv]))
 
 
+def test_binned_duplicate_coords_with_prior_row_permutation_invariance():
+    # Binning makes rows identical in (x, y, gene, weight) yet different in prior label.
+    x, y, g, pr, _, _ = make_two_type_fixture(seed=7, n_cells=10, tx_per_cell=120, G=24)
+    xg, yg = np.round(x), np.round(y)
+    key = np.column_stack([xg, yg, g])
+    _, site = np.unique(key, axis=0, return_inverse=True)
+    site = site.ravel()
+    assert np.any(np.bincount(site, weights=pr > 0) % np.bincount(site) != 0)
+    r0 = septum.segment(xg, yg, g, prior_cell_id=pr, backend="cpu", n_threads=2)
+    for sd in (1, 2, 3):
+        pm = np.random.default_rng(sd).permutation(len(xg))
+        inv = np.argsort(pm)
+        rp = septum.segment(xg[pm], yg[pm], g[pm], prior_cell_id=pr[pm], backend="cpu", n_threads=2)
+        assert np.array_equal(r0.cell_id, rp.cell_id[inv])
+        assert np.array_equal(r0.posterior, rp.posterior[inv])
+
+
 def test_real_2x2_tiling_preserves_stainfree_and_prior_seam_cells():
     rng = np.random.default_rng(555)
     xs, ys, gs, yt, pr = [], [], [], [], []
