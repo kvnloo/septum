@@ -127,15 +127,14 @@ def build_initial_candidates(anc_d, anc_c, cen_d, cen_c, prior, k_cand: int, has
     return cand, ds, hs
 
 
-def seed_peak_owners(pk_seeds, nn, prior, n_pr: int, k_d: int, kappa_prior: float):
+def seed_peak_owners(pk_seeds, nn, n_pr: int, k_d: int):
     n = nn.shape[0]
     owner = np.zeros(n, dtype=np.int32)
     lim = min(k_d + 1, nn.shape[1])
-    allow_pr = kappa_prior < 0.5
     for p_i, tx_p in enumerate(pk_seeds):
         cid_p = n_pr + p_i + 1
         for j in nn[tx_p, :lim]:
-            if owner[j] == 0 and (prior[j] == 0 or allow_pr):
+            if owner[j] == 0:
                 owner[j] = cid_p
     return owner
 

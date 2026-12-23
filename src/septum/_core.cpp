@@ -2,7 +2,7 @@
 // spatial transcript-to-cell segmentation.
 //
 // Determinism contract: every parallel loop operates strictly over disjoint
-// output rows (`schedule(static)`). Every cross-row reduction executes either
+// output rows (`schedule(static) (or order-independent per-index schedule(dynamic))`). Every cross-row reduction executes either
 // sequentially in canonical row order or over canonicalized disjoint per-cell
 // slices, guaranteeing bit-identical results across thread counts (1t == Nt).
 //
@@ -452,23 +452,19 @@ std::tuple<py::array_t<int32_t>, py::array_t<double>, py::array_t<bool>> build_i
 py::array_t<int32_t> seed_peak_owners(
     const ArrI64& pk_seeds_arr,
     const ArrI64& nn_arr,
-    const ArrI32& prior_arr,
     int n_pr,
-    int k_d,
-    double kappa_prior
+    int k_d
 ) {
     const int64_t n = nn_arr.shape(0);
     const int64_t kp1 = nn_arr.shape(1);
     const int64_t n_pk = pk_seeds_arr.shape(0);
     const int64_t* pk = pk_seeds_arr.data();
     const int64_t* nn = nn_arr.data();
-    const int32_t* prior = prior_arr.data();
 
     py::array_t<int32_t> owner_arr(n);
     int32_t* owner = owner_arr.mutable_data();
     std::memset(owner, 0, static_cast<size_t>(n) * sizeof(int32_t));
     const int64_t lim = std::min<int64_t>(k_d + 1, kp1);
-    const bool allow_pr = (kappa_prior < 0.5);
 
     {
         py::gil_scoped_release release;
@@ -478,7 +474,7 @@ py::array_t<int32_t> seed_peak_owners(
             const int64_t base = tx_p * kp1;
             for (int64_t m = 0; m < lim; ++m) {
                 const int64_t j = nn[base + m];
-                if (owner[j] == 0 && (prior[j] == 0 || allow_pr)) {
+                if (owner[j] == 0) {
                     owner[j] = cid_p;
                 }
             }

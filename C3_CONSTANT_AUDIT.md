@@ -1,4 +1,4 @@
-# SEPTUM C3 Constant-Cliff Audit (v0.7.0)
+# SEPTUM C3 Constant-Cliff Audit (v0.10.0)
 
 **Audited `src/` commit:** `6eed3928ec024fe57a11be962e92dfd4e28a88c3` (version `0.3.1` patch on `src/septum/solver.py` on top of `46da1ac`; deleted global paired-annulus literals `1.5`, `>= 3`, `>= 4`; reused `_K_ANC = 64` as the local prior DM neighbor count `_K_ANC_DM`, tracked below as a separate open `CLIFF/HEURISTIC` row -> **18** open rows; compiled C++20/OpenMP + reference + CUDA FP64 backends).
 
@@ -221,3 +221,20 @@ Version `0.5.0` ships directly over `0.3.1` (`0.4.0` was held off PyPI). It dele
   - **22 open `CLIFF/HEURISTIC` constants (unchanged from `v0.6.0`):** `_K_CAND` (`0.1878`, `lo.s5_ari`), `_SURFACE_OFFSET` (`0.1355`, `hi.s4_bg`), `rcell_mid_frac = 0.5` (`0.0374`, `hi.s4_bg`), `sigma_surf_0 = 0.75` (`0.0347`, `hi.s4_bg`), `cent_far_mass_mult = 1.0` (`0.0239`, `hi.s4_bg`), `lepski_k_min = 12` (`0.0179`, `lo.s5_ari` — fell below `0.02` in `v0.7.0`, kept `OPEN` per standing rule because its rule was unchanged), plus the 16 inherited open cliffs from `v0.3.0`.
   - **3 derived multipliers (`>= 0.02` when perturbed `0.5×/2×`, no empirical literal):** `d_ac_vs_du_mult` (`0.0549`, equidistant Voronoi midpoint), `h_c_mult` (`0.0453`, Steiner half-width), and newly probed `lbg_meso_rdens_exp` (`0.0378`, `hi.s4_bg`, regional background shrinkage exponent matching `log_lam_hat`'s `r_dens`). Total open cliffs: **22** (**25** counting the three derived multipliers).
   - **Flat/unchanged (`< 0.02`):** `refresh_dom_p` (`0.0182`), `a_np_cap_mult` (`0.0127`, stays delisted), `W_c_mult` (`0.0113`), `_W_PRIOR_SIG` (`0.0059`), `p2_min_mass` (`0.0059`), `q_lep_min_neff` (`0.0040`), `r2_floor` (`0.0012`), `_K_REG_MAX` (`0.0010`), `csr_pfg_min` (`0.0007`), `kde_min_p` (`0.0005`), all 5 quadrature/bisection constants (`<= 0.0005`), `r_env_mult` (`0.0002`), `fden_min`/`refresh_evict_p`/`refresh_prot` (`0.0000`).
+
+
+## v0.10.0 R2 Full 59-Probe All-11-Key Verification Sweep (`src_sha256 = 23d238f9653625db199b7ff0919019e53ea1b082e3baa49564e76be42397fa83`)
+
+- **Zero new empirical constants added in `v0.10.0`:** Smooth `(1 / k_d) ** (1 - kappa_prior)` KDE interpolation, unique-site Poisson-debiased NCV bilateral NMS (reusing `nn_m`), `(1 - beta_g) * p_bg + beta_g * p_global` blending, and signal-weighted `rho_raw` introduce zero new tunable literals.
+- **Full 59-probe sweep across ALL 11 recorded probe metrics (`0` null false positives):** Re-swept all 28 base constants + PR #9's `SEAM_UNCLAIMED_FRAC = 0.5` (`0.25 / 1.0`, `tiling.py`) directly on `v0.10.0` (`src_sha256 = 23d238f9653625db199b7ff0919019e53ea1b082e3baa49564e76be42397fa83`), computing `max |delta|` over all 11 recorded metrics (`d1_f1`, `d2_f1`, `d2_sf`, `drop50_l12_f1`, `drop50_l12_rawM`, `hkh_f1`, `hlc_f1`, `low_depth_cyto_af`, `s4_bg`, `s4_f1`, `s5_ari`). Nine constants exceed `0.02`:
+  - `_K_CAND = 10` (`src/septum/solver.py:60`): max delta `0.1733` (`s5_ari`) — open empirical cliff
+  - `surface_offset = 1.0`: max delta `0.1274` (`s4_bg`) — open empirical cliff
+  - `h_c_mult = 1.0` *(derived `sqrt(pi/2)` multiplier)*: max delta `0.0769` (`hkh_f1`) — derived multiplier
+  - `d_ac_vs_du_mult = 1.0` *(exact Voronoi bisector `d_ac <= d_u`)*: max delta `0.0540` (`s4_bg`) — derived multiplier
+  - `rcell_mid_frac = 0.5`: max delta `0.0414` (`s4_bg`) — open empirical cliff
+  - `lbg_meso_rdens_exp = 1.0` *(exact `r_dens` exponent)*: max delta `0.0401` (`s4_bg`) — derived multiplier
+  - `sigma_surf_0 = 0.75`: max delta `0.0401` (`s4_bg`) — open empirical cliff
+  - `cent_far_mass_mult = 1.0` *(far-centroid `1.0 * mass` threshold)*: max delta `0.0279` (`s4_bg`) — open empirical cliff
+  - `refresh_dom_p = 0.25` *(candidate-refresh dominance floor in `src/septum/_core.cpp:583` & `src/septum/reference.py:169`)*: max delta `0.0212` (`s5_ari`) — **newly promoted to open empirical cliff #23** (in `v0.7.0`'s 11-key sweep, `refresh_dom_p = 0.25` measured `0.0182` on `s5_ari`; in `v0.10.0` it moved slightly to `0.0212`, crossing `0.02`).
+- **PR #9 constant (`tiling.py`):** `SEAM_UNCLAIMED_FRAC = 0.5` (`0.25 / 1.0`) is **`NOT_ASSESSED_ON_UNTILED_C3`** (both probes return `0.0000` because tiling only activates above `N > 1,500,000` and does not run on this untiled panel; at `1.0` seam recovery is disabled and 5 of PR #9's tiled unit tests fail, while at `0.25` all pass; relative to PyPI `0.7.0` `3d8684e3`, PR #9 introduces this constant).
+- **Open empirical cliff count:** **23** (16 inherited from earlier C3 sweeps and not re-swept in `v0.10.0`, 5 re-swept here at `>= 0.02` [plus 1 previously open re-swept constant `lepski_k_min` at `0.0174` kept open], plus pre-existing `refresh_dom_p = 0.25` crossing `0.02` from `0.0182` to `0.0212` on `s5_ari`; `0` new constants relative to `main` `3c9e2a7f`; **26** counting the three derived multipliers `h_c_mult`, `d_ac_vs_du_mult`, `lbg_meso_rdens_exp`; `SEAM_UNCLAIMED_FRAC = 0.5` marked `NOT_ASSESSED_ON_UNTILED_C3`).

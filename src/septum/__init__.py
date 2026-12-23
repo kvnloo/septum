@@ -10,7 +10,7 @@ from .result import SegmentationResult, _cell_polygons_geojson
 from .solver import _VALID_BACKENDS, _segment_single
 from .tiling import TILE_TRIGGER_N, segment_tiled
 
-__version__ = "0.7.0"
+__version__ = "0.10.0"
 __all__ = ["__version__", "SegmentationResult", "load_transcripts", "segment"]
 
 
