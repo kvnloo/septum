@@ -42,7 +42,8 @@ def test_g7_smooth_remaining_mass_peak_seeding_and_parity(monkeypatch):
 
     def fake_seed(pk_seeds, nn_m, n_pr, k_d):
         out = orig_seed(pk_seeds, nn_m, n_pr, k_d).copy()
-        pr_pos = np.nonzero(pr > 0)[0]
+        # Seeding runs on canonical rows, so index with the solver's prior labels, not the input-order `pr`.
+        pr_pos = np.nonzero(inspect.currentframe().f_back.f_locals["prior_c"] > 0)[0]
         if pr_pos.size > 0 and pk_seeds.size > 0:
             out[pr_pos[0]] = n_pr + 1
             captured["idx"] = int(pr_pos[0])

@@ -1413,6 +1413,28 @@ def _update_cell_gene_norms(
     return z_n, z_c
 
 
+def _canonicalize_axes(x: np.ndarray, y: np.ndarray, w: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Map median-centered coordinates to one axis order and sign shared by all 8 axis flips and quarter turns.
+
+    Equidistant neighbors on pixel or bin grids are resolved by row order and KD-tree traversal, which both
+    follow the signed axes. Moments are summed over sorted values, so they ignore row order, and first moments
+    pair opposite ranks, so they negate exactly with the axis. A zero or tied moment keeps the given axes.
+    """
+    def _first(v: np.ndarray) -> float:
+        s = np.sort(w * v)
+        return float(np.sum(s + s[::-1]))
+
+    def _second(v: np.ndarray) -> float:
+        return float(np.sum(np.sort(w * (v * v))))
+
+    # 0.0 - v rather than -v, so zeros stay positive
+    if _first(x) < 0.0:
+        x = 0.0 - x
+    if _first(y) < 0.0:
+        y = 0.0 - y
+    return (y, x) if _second(y) > _second(x) else (x, y)
+
+
 def _segment_single(
     x_arr: np.ndarray,
     y_arr: np.ndarray,
@@ -1473,6 +1495,7 @@ def _segment_single(
     post_scale_xy = _pow2_scale(max_abs_xy)
     x_s = x_c / post_scale_xy
     y_s = y_c / post_scale_xy
+    x_s, y_s = _canonicalize_axes(x_s, y_s, w_arr)
     span_xy = math.hypot(float(np.ptp(x_s)), float(np.ptp(y_s)))
 
     has_z_input = z_arr is not None and bool(np.min(z_arr) < np.max(z_arr))

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import numpy as np
+import pytest
 import septum
 from conftest import canonicalize, make_two_type_fixture
 
@@ -68,3 +69,26 @@ def test_so2_rotation_above_probe_target():
     r0 = septum.segment(x, y, g, prior_cell_id=pr, backend="cpu", n_threads=2)
     r37 = septum.segment(xr, yr, g, prior_cell_id=pr, backend="cpu", n_threads=2)
     assert np.array_equal(canonicalize(r0.cell_id), canonicalize(r37.cell_id))
+
+
+@pytest.mark.parametrize("pitch", [0.1, 0.5], ids=["pixel", "bin"])
+@pytest.mark.parametrize("mode", ["prior", "stain_free", "weighted_3d"])
+def test_axis_flips_and_quarter_turns_exact_on_tied_grid(mode, pitch):
+    # Grid coordinates make many neighbor distances exactly equal; continuous fixtures never reach those ties.
+    x, y, g, pr, _, _ = make_two_type_fixture(seed=11, n_cells=12, tx_per_cell=90)
+    x, y = np.round(x / pitch), np.round(y / pitch)
+    kw = {"backend": "cpu"}
+    if mode != "stain_free":
+        kw["prior_cell_id"] = pr
+    if mode == "weighted_3d":
+        rng = np.random.default_rng(12)
+        kw["z"] = rng.integers(0, 5, size=len(x)).astype(np.float64)
+        kw["weights"] = rng.integers(1, 4, size=len(x)).astype(np.float64)
+    base = septum.segment(x, y, g, **kw)
+    assert base.diagnostics["n_cells"] > 0
+    for a, b in ((x, y), (y, x)):
+        for sa in (1.0, -1.0):
+            for sb in (1.0, -1.0):
+                r = septum.segment(sa * a, sb * b, g, **kw)
+                assert np.array_equal(base.cell_id, r.cell_id), (a is y, sa, sb)
+                assert np.array_equal(base.posterior, r.posterior), (a is y, sa, sb)
