@@ -233,12 +233,10 @@ class CudaKernels:
             loo = t_w.unsqueeze(1) * t_pp
             n_cg_loo = torch.clamp(n_cg - loo, min=0.0)
             in_exp = is_nuc.unsqueeze(1)
-            mn_c = torch.clamp(t_cmn[c_idx] - torch.where(in_exp, loo, torch.zeros_like(loo)), min=0.0)
-            mc_c = torch.clamp(t_cmc[c_idx] - torch.where(in_exp, torch.zeros_like(loo), loo), min=0.0)
+            n_tot_loo = torch.clamp(t_cmn[c_idx] + t_cmc[c_idx] - loo, min=0.0)
             mng_i = t_mng[t_g].unsqueeze(1)
             mcg_i = t_mcg[t_g].unsqueeze(1)
-            denom_cg = mn_c * mng_i + mc_c * mcg_i + alpha_within
-            theta_cg = (n_cg_loo + alpha_within * mu_cg) / torch.clamp(denom_cg, min=eps)
+            theta_cg = (n_cg_loo + alpha_within * mu_cg) / torch.clamp(n_tot_loo + alpha_within, min=eps)
             z_norm = torch.where(in_exp, t_czn[c_idx], t_czc[c_idx])
             m_comp_i = torch.where(in_exp, mng_i, mcg_i)
             p_cg = (theta_cg * m_comp_i) / torch.clamp(z_norm, min=eps)

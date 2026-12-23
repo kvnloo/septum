@@ -283,10 +283,8 @@ def compute_log_affinities(
                 n_cg = float(data[s0 + pos]) if (s0 + pos < s1 and indices[s0 + pos] == gi) else 0.0
                 loo = wi * float(pprev[i, s])
                 n_cg_loo = max(0.0, n_cg - loo)
-                mn_c = max(0.0, float(cell_mn[ci]) - (loo if is_nuc else 0.0))
-                mc_c = max(0.0, float(cell_mc[ci]) - (0.0 if is_nuc else loo))
-                denom_cg = mn_c * float(mnuc_g[gi]) + mc_c * float(mcyto_g[gi]) + alpha_within
-                theta_cg = (n_cg_loo + alpha_within * mu_cg) / max(denom_cg, _EPS)
+                n_tot_loo = max(0.0, float(cell_mn[ci]) + float(cell_mc[ci]) - loo)
+                theta_cg = (n_cg_loo + alpha_within * mu_cg) / max(n_tot_loo + alpha_within, _EPS)
                 z_norm = float(cell_zn[ci] if is_nuc else cell_zc[ci])
                 p_cg = (theta_cg * m_comp_g) / max(z_norm, _EPS)
                 term_gene = wi * ((log_pavg_c - log_pbg) + bg_gi * (math.log(max(p_cg, _EPS)) - log_pavg_c))

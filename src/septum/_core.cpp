@@ -898,10 +898,8 @@ std::pair<py::array_t<double>, py::array_t<double>> compute_log_affinities(
                     const double n_cg = csr_lookup(indptr, indices, data, ci, gi);
                     const double loo = wi * pprev[cb + s];
                     const double n_cg_loo = std::max(0.0, n_cg - loo);
-                    const double mn_c = std::max(0.0, cell_mn[ci] - (is_nuc ? loo : 0.0));
-                    const double mc_c = std::max(0.0, cell_mc[ci] - (is_nuc ? 0.0 : loo));
-                    const double denom_cg = mn_c * m_ng + mc_c * m_cg + alpha_within;
-                    const double theta_cg = (n_cg_loo + alpha_within * mu_cg) / std::max(denom_cg, kEps);
+                    const double n_tot_loo = std::max(0.0, cell_mn[ci] + cell_mc[ci] - loo);
+                    const double theta_cg = (n_cg_loo + alpha_within * mu_cg) / std::max(n_tot_loo + alpha_within, kEps);
                     const double z_norm = is_nuc ? cell_zn[ci] : cell_zc[ci];
                     const double p_cg = (theta_cg * m_comp_g) / std::max(z_norm, kEps);
                     term_gene = wi * ((log_pavg_c - log_pbg) + bg_gi * (std::log(std::max(p_cg, kEps)) - log_pavg_c));
