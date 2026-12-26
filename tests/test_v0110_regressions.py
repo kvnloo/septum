@@ -264,7 +264,8 @@ def test_exact_sparse_site_mix_rho_raw_on_binned_grid() -> None:
     assert a_bin < 120.0, f"binned alpha_knn spiked under first-gene approximation: {a_bin}"
     assert 0.35 * a_raw <= a_bin <= 2.5 * a_raw, f"binned alpha_knn drifted: raw={a_raw} bin={a_bin}"
     import inspect
-    assert "_W_s.multiply(_W_nb)" in inspect.getsource(solver._segment_single)
+    assert "planar.sums(" in inspect.getsource(solver._segment_single)
+    assert "multiply(" in inspect.getsource(solver._Planar.sums)
 
 
 def test_normalized_multinomial_dirichlet_denominator_and_parity() -> None:

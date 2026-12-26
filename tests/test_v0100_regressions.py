@@ -43,7 +43,10 @@ def test_g7_smooth_remaining_mass_peak_seeding_and_parity(monkeypatch):
     def fake_seed(pk_seeds, nn_m, n_pr, k_d):
         out = orig_seed(pk_seeds, nn_m, n_pr, k_d).copy()
         # Seeding runs on canonical rows, so index with the solver's prior labels, not the input-order `pr`.
-        pr_pos = np.nonzero(inspect.currentframe().f_back.f_locals["prior_c"] > 0)[0]
+        fr = inspect.currentframe().f_back
+        while fr is not None and "prior_c" not in fr.f_locals:
+            fr = fr.f_back
+        pr_pos = np.nonzero(fr.f_locals["prior_c"] > 0)[0]
         if pr_pos.size > 0 and pk_seeds.size > 0:
             out[pr_pos[0]] = n_pr + 1
             captured["idx"] = int(pr_pos[0])
@@ -135,13 +138,9 @@ def test_g8_monotone_radial_probe_cap_covers_full_radial_span():
 def test_smooth_prior_trust_kde_interpolation():
     """Spatial KDE smoothing interpolates continuously as (1 / k_d) ** (1 - kappa_prior): 0.1 SF to ~1.0 strong prior."""
     seen_sf, seen_pr = [], []
-    orig_cla = cpp_kernels.compute_log_affinities
+    orig_cla = ref_kernels.compute_log_affinities
     def make_spy(bucket):
         def _spy(*args):
-            # kde_smooth is the 5th-from-last positional float before (p_avg, beta_g, z_fg_n, z_fg_c, nt)
-            for a in args:
-                if isinstance(a, float) and 0.05 <= a <= 1.05:
-                    pass
             # Exact index: args[-6] is kde_smooth!
             bucket.append(float(args[-6]))
             return orig_cla(*args)
@@ -157,20 +156,25 @@ def test_smooth_prior_trust_kde_interpolation():
         prs.append(np.where(np.hypot(dx, dy) < 1.5, c, 0).astype(np.int32))
     x = np.concatenate(xs); y = np.concatenate(ys); g = np.concatenate(gs); pr = np.concatenate(prs)
 
-    cpp_kernels.compute_log_affinities = make_spy(seen_sf)
+    ref_kernels.compute_log_affinities = make_spy(seen_sf)
     try:
-        r_sf = septum.segment(x, y, g, n_threads=2)
+        r_sf_ref = septum.segment(x, y, g, backend="reference", n_threads=1)
     finally:
-        cpp_kernels.compute_log_affinities = orig_cla
+        ref_kernels.compute_log_affinities = orig_cla
 
-    cpp_kernels.compute_log_affinities = make_spy(seen_pr)
+    ref_kernels.compute_log_affinities = make_spy(seen_pr)
     try:
-        r_pr = septum.segment(x, y, g, prior_cell_id=pr, n_threads=2)
+        r_pr_ref = septum.segment(x, y, g, prior_cell_id=pr, backend="reference", n_threads=1)
     finally:
-        cpp_kernels.compute_log_affinities = orig_cla
+        ref_kernels.compute_log_affinities = orig_cla
+
+    r_sf_cpp = septum.segment(x, y, g, n_threads=2)
+    r_pr_cpp = septum.segment(x, y, g, prior_cell_id=pr, n_threads=2)
+    assert np.array_equal(r_sf_cpp.cell_id, r_sf_ref.cell_id)
+    assert np.array_equal(r_pr_cpp.cell_id, r_pr_ref.cell_id)
 
     assert seen_sf and math.isclose(seen_sf[0], 0.1, rel_tol=1e-6)
-    kap = float(r_pr.diagnostics["kappa_prior"])
+    kap = float(r_pr_ref.diagnostics["kappa_prior"])
     assert kap > 0.8
     assert seen_pr and math.isclose(seen_pr[0], (1.0 / 10.0) ** (1.0 - kap), rel_tol=1e-6)
     assert seen_pr[0] > 0.7
@@ -248,12 +252,8 @@ def test_ncv_bilateral_nms_separation_debiasing_tfidf_and_default_ws_dups():
 def test_pbg_beta_blending_preserves_ambient_and_unpoisons_structured_markers():
     """beta_g-blended p_bg keeps empirical ambient p_bg on unstructured probes (beta_g~0) while using p_global on structured markers (beta_g~1)."""
     seen = []
-    orig_cla = cpp_kernels.compute_log_affinities
+    orig_cla = ref_kernels.compute_log_affinities
     def spy_cla(*args):
-        # Capture (p_bg_passed, beta_g_vec) on it >= 1!
-        # args layout: ..., m_nuc_g, m_cyto_g, p_bg, alpha_within, ..., p_avg, beta_g_vec, z_fg_n, z_fg_c, nt
-        p_bg_arg = np.asarray(args[25], dtype=np.float64).copy() if len(args) > 30 else None
-        # Find p_bg_arg and beta_g_vec safely by matching shape (n_genes,) = (10,)
         arrs10 = [np.asarray(a, dtype=np.float64).copy() for a in args if isinstance(a, np.ndarray) and a.ndim == 1 and a.shape == (10,) and a.dtype == np.float64]
         seen.append(arrs10)
         return orig_cla(*args)
@@ -273,11 +273,13 @@ def test_pbg_beta_blending_preserves_ambient_and_unpoisons_structured_markers():
     x = np.concatenate(xs); y = np.concatenate(ys); g = np.concatenate(gs); pr = np.concatenate(prs)
     p_glob = np.bincount(g, minlength=10).astype(np.float64); p_glob /= p_glob.sum()
 
-    cpp_kernels.compute_log_affinities = spy_cla
+    ref_kernels.compute_log_affinities = spy_cla
     try:
-        septum.segment(x, y, g, prior_cell_id=pr, n_threads=2)
+        r_ref = septum.segment(x, y, g, prior_cell_id=pr, backend="reference", n_threads=1)
     finally:
-        cpp_kernels.compute_log_affinities = orig_cla
+        ref_kernels.compute_log_affinities = orig_cla
+    r_cpp = septum.segment(x, y, g, prior_cell_id=pr, n_threads=2)
+    assert np.array_equal(r_cpp.cell_id, r_ref.cell_id)
 
     assert len(seen) >= 2
     # In arrs10: [m_nuc_g, m_cyto_g, p_bg_used, p_avg, beta_g_vec] -> indices 2 and 4!

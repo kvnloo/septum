@@ -782,7 +782,3 @@ def compute_hull_d_surf(pts2, cand, ds, hs, has_z: bool, dz, hull_indptr, hull_x
             else:
                 ds[i, s] = d_xy
 
-
-
-def has_openmp() -> bool:
-    return False

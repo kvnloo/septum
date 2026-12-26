@@ -2,20 +2,19 @@
 // spatial transcript-to-cell segmentation.
 //
 // Determinism contract: every parallel loop operates strictly over disjoint
-// output rows (`schedule(static) (or order-independent per-index schedule(dynamic))`). Every cross-row reduction executes either
-// sequentially in canonical row order or over canonicalized disjoint per-cell
-// slices, guaranteeing bit-identical results across thread counts (1t == Nt).
-//
-// Portability: every OpenMP include and pragma is guarded by `#ifdef _OPENMP`
-// so single-threaded builds (including Apple Clang without libomp) compile
-// cleanly with `-std=c++20 -Wall -Wextra -Werror`.
+// output rows over contiguous slices. Each reduction executes sequentially
+// in canonical order or over independent cells; integer counts are exact.
+// No parallel runtime is required by the extension.
 
 #include <pybind11/numpy.h>
 #include <pybind11/pybind11.h>
 #include <pybind11/stl.h>
 
+#include <numeric>
 #include <algorithm>
+#include <array>
 #include <cmath>
+#include <memory>
 #include <cstdint>
 #include <cstring>
 #include <limits>
@@ -23,13 +22,23 @@
 #include <utility>
 #include <vector>
 
-#ifdef _OPENMP
-#include <omp.h>
-#endif
+#include <functional>
+#include <atomic>
+#include <mutex>
+#include <condition_variable>
+#include <unordered_map>
+#include <stdexcept>
+#include <thread>
+#include <exception>
+
+#include "team.hpp"
 
 namespace py = pybind11;
 
 namespace {
+
+using septum_mt::slices;
+
 
 constexpr double kEps = 1e-12;
 constexpr double kPi = 3.141592653589793238462643383279502884;
@@ -121,9 +130,10 @@ inline void sym_eigh_3x3(const double A_in[3][3], double evals[3], double V[3][3
 }
 
 // 1. Weighted k_d-NN 2D density and Gaussian-smoothed log-density.
+template<class IndexArray>
 std::pair<py::array_t<double>, py::array_t<double>> compute_density_and_smooth(
     const ArrF64& d2_arr,
-    const ArrI64& nn_arr,
+    const IndexArray& nn_arr,
     const ArrF64& w_arr,
     int k_d,
     double h_kde,
@@ -132,7 +142,7 @@ std::pair<py::array_t<double>, py::array_t<double>> compute_density_and_smooth(
     const int64_t n = nn_arr.shape(0);
     const int64_t kp1 = nn_arr.shape(1);
     const double* d2 = d2_arr.data();
-    const int64_t* nn = nn_arr.data();
+    const auto* nn = nn_arr.data();
     const double* w = w_arr.data();
 
     py::array_t<double> lam_arr(n);
@@ -148,54 +158,53 @@ std::pair<py::array_t<double>, py::array_t<double>> compute_density_and_smooth(
 
     {
         py::gil_scoped_release release;
-#ifdef _OPENMP
-#pragma omp parallel for schedule(static) num_threads(nt)
-#endif
-        for (int64_t i = 0; i < n; ++i) {
-            double wk = 0.0;
-            int cnt = 0;
-            double rk = 0.0;
-            const int64_t base = i * kp1;
-            for (int64_t m = 0; m < kp1; ++m) {
-                const int64_t j = nn[base + m];
-                if (j == i) continue;
-                wk += w[j];
-                ++cnt;
-                if (cnt == k_d) {
-                    rk = d2[base + m];
-                    break;
+        slices(nt, 0, n, [&](int64_t row_begin, int64_t row_end) {
+            for (int64_t i = row_begin; i < row_end; ++i) {
+                double wk = 0.0;
+                int cnt = 0;
+                double rk = 0.0;
+                const int64_t base = i * kp1;
+                for (int64_t m = 0; m < kp1; ++m) {
+                    const int64_t j = nn[base + m];
+                    if (j == i) continue;
+                    wk += w[j];
+                    ++cnt;
+                    if (cnt == k_d) {
+                        rk = d2[base + m];
+                        break;
+                    }
                 }
+                if (rk < 1e-6) rk = 1e-6;
+                const double val = std::max(wk * corr / (kPi * rk * rk), kEps);
+                lam[i] = val;
+                log_lam[static_cast<size_t>(i)] = std::log(val);
             }
-            if (rk < 1e-6) rk = 1e-6;
-            const double val = std::max(wk * corr / (kPi * rk * rk), kEps);
-            lam[i] = val;
-            log_lam[static_cast<size_t>(i)] = std::log(val);
-        }
+        });
 
-#ifdef _OPENMP
-#pragma omp parallel for schedule(static) num_threads(nt)
-#endif
-        for (int64_t i = 0; i < n; ++i) {
-            double num = w[i] * log_lam[static_cast<size_t>(i)];
-            double den = w[i];
-            const int64_t base = i * kp1;
-            for (int64_t m = 0; m < kp1; ++m) {
-                const int64_t j = nn[base + m];
-                if (j == i) continue;
-                const double dd = d2[base + m];
-                const double kw = w[j] * std::exp(-dd * dd * inv_2h2);
-                num += kw * log_lam[static_cast<size_t>(j)];
-                den += kw;
+        slices(nt, 0, n, [&](int64_t row_begin, int64_t row_end) {
+            for (int64_t i = row_begin; i < row_end; ++i) {
+                double num = w[i] * log_lam[static_cast<size_t>(i)];
+                double den = w[i];
+                const int64_t base = i * kp1;
+                for (int64_t m = 0; m < kp1; ++m) {
+                    const int64_t j = nn[base + m];
+                    if (j == i) continue;
+                    const double dd = d2[base + m];
+                    const double kw = w[j] * std::exp(-dd * dd * inv_2h2);
+                    num += kw * log_lam[static_cast<size_t>(j)];
+                    den += kw;
+                }
+                lls[i] = num / std::max(den, kEps);
             }
-            lls[i] = num / std::max(den, kEps);
-        }
+        });
     }
     return {lam_arr, log_lam_s_arr};
 }
 
 // 2. Per-row numerator, weight sum, and squared-weight sum for k_d-NN homophily.
+template<class IndexArray>
 std::tuple<double, double, double> pearson_homophily_sums(
-    const ArrI64& nn_arr,
+    const IndexArray& nn_arr,
     const ArrI32& g_arr,
     const ArrF64& w_arr,
     const ArrF64& wg_arr,
@@ -204,7 +213,7 @@ std::tuple<double, double, double> pearson_homophily_sums(
 ) {
     const int64_t n = nn_arr.shape(0);
     const int64_t kp1 = nn_arr.shape(1);
-    const int64_t* nn = nn_arr.data();
+    const auto* nn = nn_arr.data();
     const int32_t* g = g_arr.data();
     const double* w = w_arr.data();
     const double* wg = wg_arr.data();
@@ -218,30 +227,29 @@ std::tuple<double, double, double> pearson_homophily_sums(
 
     {
         py::gil_scoped_release release;
-#ifdef _OPENMP
-#pragma omp parallel for schedule(static) num_threads(nt)
-#endif
-        for (int64_t i = 0; i < n; ++i) {
-            const int32_t gi = g[i];
-            const double wi = w[i];
-            const double wgi = wg[gi];
-            const int64_t base = i * kp1;
-            int cnt = 0;
-            double s = 0.0, ws = 0.0, w2s = 0.0;
-            for (int64_t m = 0; m < kp1; ++m) {
-                const int64_t j = nn[base + m];
-                if (j == i) continue;
-                const double ww = wi * w[j];
-                ws += ww;
-                w2s += ww * ww;
-                if (g[j] == gi) s += ww * wgi;
-                ++cnt;
-                if (cnt == k_d) break;
+        slices(nt, 0, n, [&](int64_t row_begin, int64_t row_end) {
+            for (int64_t i = row_begin; i < row_end; ++i) {
+                const int32_t gi = g[i];
+                const double wi = w[i];
+                const double wgi = wg[gi];
+                const int64_t base = i * kp1;
+                int cnt = 0;
+                double s = 0.0, ws = 0.0, w2s = 0.0;
+                for (int64_t m = 0; m < kp1; ++m) {
+                    const int64_t j = nn[base + m];
+                    if (j == i) continue;
+                    const double ww = wi * w[j];
+                    ws += ww;
+                    w2s += ww * ww;
+                    if (g[j] == gi) s += ww * wgi;
+                    ++cnt;
+                    if (cnt == k_d) break;
+                }
+                rs[static_cast<size_t>(i)] = s;
+                rw[static_cast<size_t>(i)] = ws;
+                rw2[static_cast<size_t>(i)] = w2s;
             }
-            rs[static_cast<size_t>(i)] = s;
-            rw[static_cast<size_t>(i)] = ws;
-            rw2[static_cast<size_t>(i)] = w2s;
-        }
+        });
         for (int64_t i = 0; i < n; ++i) {
             s_tot += rs[static_cast<size_t>(i)];
             w_tot += rw[static_cast<size_t>(i)];
@@ -252,8 +260,9 @@ std::tuple<double, double, double> pearson_homophily_sums(
 }
 
 // 3. Compare Pearson gene homophily for xy-neighbors close vs far in z.
+template<class IndexArray>
 std::tuple<double, double, double, double, double, double> z_split_homophily_sums(
-    const ArrI64& nn_arr,
+    const IndexArray& nn_arr,
     const ArrF64& z_arr,
     const ArrI32& g_arr,
     const ArrF64& w_arr,
@@ -264,7 +273,7 @@ std::tuple<double, double, double, double, double, double> z_split_homophily_sum
 ) {
     const int64_t n = nn_arr.shape(0);
     const int64_t kp1 = nn_arr.shape(1);
-    const int64_t* nn = nn_arr.data();
+    const auto* nn = nn_arr.data();
     const double* z = z_arr.data();
     const int32_t* g = g_arr.data();
     const double* w = w_arr.data();
@@ -276,34 +285,33 @@ std::tuple<double, double, double, double, double, double> z_split_homophily_sum
     double out[6] = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
     {
         py::gil_scoped_release release;
-#ifdef _OPENMP
-#pragma omp parallel for schedule(static) num_threads(nt)
-#endif
-        for (int64_t i = 0; i < n; ++i) {
-            const int32_t gi = g[i];
-            const double wi = w[i];
-            const double zi = z[i];
-            const double wgi = wg[gi];
-            const int64_t base = i * kp1;
-            int cnt = 0;
-            double a1 = 0.0, b1 = 0.0, c1 = 0.0, a2 = 0.0, b2 = 0.0, c2 = 0.0;
-            for (int64_t m = 0; m < kp1; ++m) {
-                const int64_t j = nn[base + m];
-                if (j == i) continue;
-                const double ww = wi * w[j];
-                const double hit = (g[j] == gi) ? wgi : 0.0;
-                if (std::abs(zi - z[j]) <= dz_med) {
-                    a1 += ww * hit; b1 += ww; c1 += ww * ww;
-                } else {
-                    a2 += ww * hit; b2 += ww; c2 += ww * ww;
+        slices(nt, 0, n, [&](int64_t row_begin, int64_t row_end) {
+            for (int64_t i = row_begin; i < row_end; ++i) {
+                const int32_t gi = g[i];
+                const double wi = w[i];
+                const double zi = z[i];
+                const double wgi = wg[gi];
+                const int64_t base = i * kp1;
+                int cnt = 0;
+                double a1 = 0.0, b1 = 0.0, c1 = 0.0, a2 = 0.0, b2 = 0.0, c2 = 0.0;
+                for (int64_t m = 0; m < kp1; ++m) {
+                    const int64_t j = nn[base + m];
+                    if (j == i) continue;
+                    const double ww = wi * w[j];
+                    const double hit = (g[j] == gi) ? wgi : 0.0;
+                    if (std::abs(zi - z[j]) <= dz_med) {
+                        a1 += ww * hit; b1 += ww; c1 += ww * ww;
+                    } else {
+                        a2 += ww * hit; b2 += ww; c2 += ww * ww;
+                    }
+                    ++cnt;
+                    if (cnt == k_d) break;
                 }
-                ++cnt;
-                if (cnt == k_d) break;
+                double* row = &buf[static_cast<size_t>(i) * 6];
+                row[0] = a1; row[1] = b1; row[2] = c1;
+                row[3] = a2; row[4] = b2; row[5] = c2;
             }
-            double* row = &buf[static_cast<size_t>(i) * 6];
-            row[0] = a1; row[1] = b1; row[2] = c1;
-            row[3] = a2; row[4] = b2; row[5] = c2;
-        }
+        });
         for (int64_t i = 0; i < n; ++i) {
             const double* row = &buf[static_cast<size_t>(i) * 6];
             for (int t = 0; t < 6; ++t) out[t] += row[t];
@@ -313,15 +321,16 @@ std::tuple<double, double, double, double, double, double> z_split_homophily_sum
 }
 
 // 4. Identify local maxima and prior neighborhood coverage in k-NN graph.
+template<class IndexArray>
 std::pair<py::array_t<bool>, py::array_t<bool>> find_local_maxima_and_prior_cover(
-    const ArrI64& nn_arr,
+    const IndexArray& nn_arr,
     const ArrF64& score_arr,
     const ArrI32& prior_arr,
     int n_threads
 ) {
     const int64_t n = nn_arr.shape(0);
     const int64_t kp1 = nn_arr.shape(1);
-    const int64_t* nn = nn_arr.data();
+    const auto* nn = nn_arr.data();
     const double* score = score_arr.data();
     const int32_t* prior = prior_arr.data();
     const int nt = clamp_threads(n_threads);
@@ -334,24 +343,23 @@ std::pair<py::array_t<bool>, py::array_t<bool>> find_local_maxima_and_prior_cove
 
     {
         py::gil_scoped_release release;
-#ifdef _OPENMP
-#pragma omp parallel for schedule(static) num_threads(nt)
-#endif
-        for (int64_t i = 0; i < n; ++i) {
-            const double si = score[i];
-            bool hp = (prior[i] > 0);
-            bool ok = true;
-            const int64_t base = i * kp1;
-            for (int64_t m = 0; m < kp1; ++m) {
-                const int64_t j = nn[base + m];
-                if (j == i) continue;
-                if (prior[j] > 0) hp = true;
-                const double sj = score[j];
-                if (sj > si || (sj == si && j < i)) ok = false;
+        slices(nt, 0, n, [&](int64_t row_begin, int64_t row_end) {
+            for (int64_t i = row_begin; i < row_end; ++i) {
+                const double si = score[i];
+                bool hp = (prior[i] > 0);
+                bool ok = true;
+                const int64_t base = i * kp1;
+                for (int64_t m = 0; m < kp1; ++m) {
+                    const int64_t j = nn[base + m];
+                    if (j == i) continue;
+                    if (prior[j] > 0) hp = true;
+                    const double sj = score[j];
+                    if (sj > si || (sj == si && j < i)) ok = false;
+                }
+                is_max[i] = ok;
+                has_pr[i] = hp;
             }
-            is_max[i] = ok;
-            has_pr[i] = hp;
-        }
+        });
     }
     return {is_max_arr, has_pr_arr};
 }
@@ -387,71 +395,71 @@ std::tuple<py::array_t<int32_t>, py::array_t<double>, py::array_t<bool>> build_i
 
     {
         py::gil_scoped_release release;
-#ifdef _OPENMP
-#pragma omp parallel for schedule(static) num_threads(nt)
-#endif
-        for (int64_t i = 0; i < n; ++i) {
-            const int64_t ob = i * k_cand;
-            for (int s = 0; s < k_cand; ++s) {
-                cand[ob + s] = 0;
-                ds[ob + s] = kHuge;
-                hs[ob + s] = false;
-            }
-            int cnt = 0;
-            const int32_t pi = prior[i];
-            if (pi > 0 && k_cand > 0) {
-                cand[ob] = pi;
-                ds[ob] = 0.0;
-                hs[ob] = true;
-                cnt = 1;
-            }
-            if (has_anc) {
-                const int64_t ab = i * k_anc;
-                for (int64_t m = 0; m < k_anc; ++m) {
-                    const int32_t c = anc_c[ab + m];
-                    if (c <= 0) continue;
-                    const double dc = anc_d[ab + m];
-                    int found = -1;
-                    for (int s = 0; s < cnt; ++s) {
-                        if (cand[ob + s] == c) { found = s; break; }
-                    }
-                    if (found >= 0) {
-                        if (dc < ds[ob + found]) {
-                            ds[ob + found] = dc;
-                            hs[ob + found] = true;
+        slices(nt, 0, n, [&](int64_t row_begin, int64_t row_end) {
+            for (int64_t i = row_begin; i < row_end; ++i) {
+                const int64_t ob = i * k_cand;
+                for (int s = 0; s < k_cand; ++s) {
+                    cand[ob + s] = 0;
+                    ds[ob + s] = kHuge;
+                    hs[ob + s] = false;
+                }
+                int cnt = 0;
+                const int32_t pi = prior[i];
+                if (pi > 0 && k_cand > 0) {
+                    cand[ob] = pi;
+                    ds[ob] = 0.0;
+                    hs[ob] = true;
+                    cnt = 1;
+                }
+                if (has_anc) {
+                    const int64_t ab = i * k_anc;
+                    for (int64_t m = 0; m < k_anc; ++m) {
+                        const int32_t c = anc_c[ab + m];
+                        if (c <= 0) continue;
+                        const double dc = anc_d[ab + m];
+                        int found = -1;
+                        for (int s = 0; s < cnt; ++s) {
+                            if (cand[ob + s] == c) { found = s; break; }
                         }
-                    } else if (cnt < k_cand) {
+                        if (found >= 0) {
+                            if (dc < ds[ob + found]) {
+                                ds[ob + found] = dc;
+                                hs[ob + found] = true;
+                            }
+                        } else if (cnt < k_cand) {
+                            cand[ob + cnt] = c;
+                            ds[ob + cnt] = dc;
+                            hs[ob + cnt] = true;
+                            ++cnt;
+                        }
+                    }
+                }
+                const int64_t cb = i * k_cen;
+                for (int64_t m = 0; m < k_cen && cnt < k_cand; ++m) {
+                    const int32_t c = cen_c[cb + m];
+                    if (c <= 0) continue;
+                    bool found = false;
+                    for (int s = 0; s < cnt; ++s) {
+                        if (cand[ob + s] == c) { found = true; break; }
+                    }
+                    if (!found) {
                         cand[ob + cnt] = c;
-                        ds[ob + cnt] = dc;
-                        hs[ob + cnt] = true;
+                        ds[ob + cnt] = cen_d[cb + m];
+                        hs[ob + cnt] = false;
                         ++cnt;
                     }
                 }
             }
-            const int64_t cb = i * k_cen;
-            for (int64_t m = 0; m < k_cen && cnt < k_cand; ++m) {
-                const int32_t c = cen_c[cb + m];
-                if (c <= 0) continue;
-                bool found = false;
-                for (int s = 0; s < cnt; ++s) {
-                    if (cand[ob + s] == c) { found = true; break; }
-                }
-                if (!found) {
-                    cand[ob + cnt] = c;
-                    ds[ob + cnt] = cen_d[cb + m];
-                    hs[ob + cnt] = false;
-                    ++cnt;
-                }
-            }
-        }
+        });
     }
     return {cand_arr, ds_arr, hs_arr};
 }
 
 // 6. Deterministic peak neighborhood seeding.
+template<class IndexArray>
 py::array_t<int32_t> seed_peak_owners(
     const ArrI64& pk_seeds_arr,
-    const ArrI64& nn_arr,
+    const IndexArray& nn_arr,
     int n_pr,
     int k_d
 ) {
@@ -459,7 +467,7 @@ py::array_t<int32_t> seed_peak_owners(
     const int64_t kp1 = nn_arr.shape(1);
     const int64_t n_pk = pk_seeds_arr.shape(0);
     const int64_t* pk = pk_seeds_arr.data();
-    const int64_t* nn = nn_arr.data();
+    const auto* nn = nn_arr.data();
 
     py::array_t<int32_t> owner_arr(n);
     int32_t* owner = owner_arr.mutable_data();
@@ -484,9 +492,10 @@ py::array_t<int32_t> seed_peak_owners(
 }
 
 // 7. Refresh candidate slots along k-NN graph with geodesic d_surf propagation.
+template<class IndexArray>
 std::tuple<py::array_t<int32_t>, py::array_t<double>, py::array_t<bool>, py::array_t<double>>
 refresh_candidates_from_knn(
-    const ArrI64& nn_arr,
+    const IndexArray& nn_arr,
     const ArrF64& d_nn_arr,
     const ArrI32& cand_arr,
     const ArrF64& ds_arr,
@@ -499,7 +508,7 @@ refresh_candidates_from_knn(
     const int64_t n = cand_arr.shape(0);
     const int64_t k_cand = cand_arr.shape(1);
     const int64_t kp1 = nn_arr.shape(1);
-    const int64_t* nn = nn_arr.data();
+    const auto* nn = nn_arr.data();
     const double* d_nn = d_nn_arr.data();
     const int32_t* cand = cand_arr.data();
     const double* ds = ds_arr.data();
@@ -527,96 +536,95 @@ refresh_candidates_from_knn(
 
     {
         py::gil_scoped_release release;
-#ifdef _OPENMP
-#pragma omp parallel for schedule(static) num_threads(nt)
-#endif
-        for (int64_t i = 0; i < n; ++i) {
-            const int64_t base = i * k_cand;
-            double bp = 0.0;
-            int32_t bc = 0;
-            double bds = kHuge;
-            uint8_t bhs = 0;
-            for (int64_t s = 0; s < k_cand; ++s) {
-                const int32_t c = cand[base + s];
-                if (c > 0 && active[c - 1] && pfg[base + s] > bp) {
-                    bp = pfg[base + s];
-                    bc = c;
-                    bds = ds[base + s];
-                    bhs = hs[base + s] ? 1 : 0;
-                }
-            }
-            dom_c[static_cast<size_t>(i)] = bc;
-            dom_p[static_cast<size_t>(i)] = bp;
-            dom_ds[static_cast<size_t>(i)] = bds;
-            dom_hs[static_cast<size_t>(i)] = bhs;
-        }
-
-#ifdef _OPENMP
-#pragma omp parallel for schedule(static) num_threads(nt)
-#endif
-        for (int64_t i = 0; i < n; ++i) {
-            const int64_t base = i * k_cand;
-            const int32_t pi = prior[i];
-            double slot_p[32];
-            for (int64_t s = 0; s < k_cand; ++s) {
-                const int32_t c = cand[base + s];
-                if (c > 0 && active[c - 1]) {
-                    ncand[base + s] = c;
-                    nds[base + s] = ds[base + s];
-                    nhs[base + s] = hs[base + s];
-                    npfg[base + s] = pfg[base + s];
-                    if (s < 32) slot_p[s] = pfg[base + s];
-                } else {
-                    ncand[base + s] = 0;
-                    nds[base + s] = kHuge;
-                    nhs[base + s] = false;
-                    npfg[base + s] = 0.0;
-                    if (s < 32) slot_p[s] = -1.0;
-                }
-            }
-            const int64_t nb = i * kp1;
-            const int64_t kc_cap = std::min<int64_t>(k_cand, 32);
-            for (int64_t m = 0; m < lim; ++m) {
-                const int64_t j = nn[nb + m];
-                if (j == i) continue;
-                const int32_t cj = dom_c[static_cast<size_t>(j)];
-                if (cj <= 0 || dom_p[static_cast<size_t>(j)] < 0.25) continue;
-                bool present = false;
+        slices(nt, 0, n, [&](int64_t row_begin, int64_t row_end) {
+            for (int64_t i = row_begin; i < row_end; ++i) {
+                const int64_t base = i * k_cand;
+                double bp = 0.0;
+                int32_t bc = 0;
+                double bds = kHuge;
+                uint8_t bhs = 0;
                 for (int64_t s = 0; s < k_cand; ++s) {
-                    if (ncand[base + s] == cj) { present = true; break; }
-                }
-                if (present) continue;
-                int64_t worst_s = -1;
-                double worst_p = 0.05;
-                for (int64_t s = 0; s < kc_cap; ++s) {
-                    const int32_t cs = ncand[base + s];
-                    if (cs == pi && pi > 0 && active[pi - 1]) continue;
-                    if (slot_p[s] < worst_p) {
-                        worst_p = slot_p[s];
-                        worst_s = s;
+                    const int32_t c = cand[base + s];
+                    if (c > 0 && active[c - 1] && pfg[base + s] > bp) {
+                        bp = pfg[base + s];
+                        bc = c;
+                        bds = ds[base + s];
+                        bhs = hs[base + s] ? 1 : 0;
                     }
                 }
-                if (worst_s >= 0) {
-                    ncand[base + worst_s] = cj;
-                    if (dom_hs[static_cast<size_t>(j)] && dom_ds[static_cast<size_t>(j)] < 1e8) {
-                        nds[base + worst_s] = dom_ds[static_cast<size_t>(j)] + d_nn[nb + m];
-                        nhs[base + worst_s] = true;
+                dom_c[static_cast<size_t>(i)] = bc;
+                dom_p[static_cast<size_t>(i)] = bp;
+                dom_ds[static_cast<size_t>(i)] = bds;
+                dom_hs[static_cast<size_t>(i)] = bhs;
+            }
+        });
+
+        slices(nt, 0, n, [&](int64_t row_begin, int64_t row_end) {
+            for (int64_t i = row_begin; i < row_end; ++i) {
+                const int64_t base = i * k_cand;
+                const int32_t pi = prior[i];
+                double slot_p[32];
+                for (int64_t s = 0; s < k_cand; ++s) {
+                    const int32_t c = cand[base + s];
+                    if (c > 0 && active[c - 1]) {
+                        ncand[base + s] = c;
+                        nds[base + s] = ds[base + s];
+                        nhs[base + s] = hs[base + s];
+                        npfg[base + s] = pfg[base + s];
+                        if (s < 32) slot_p[s] = pfg[base + s];
                     } else {
-                        nds[base + worst_s] = kHuge;
-                        nhs[base + worst_s] = false;
+                        ncand[base + s] = 0;
+                        nds[base + s] = kHuge;
+                        nhs[base + s] = false;
+                        npfg[base + s] = 0.0;
+                        if (s < 32) slot_p[s] = -1.0;
                     }
-                    npfg[base + worst_s] = 0.0;
-                    slot_p[worst_s] = dom_p[static_cast<size_t>(j)] * 0.2;
+                }
+                const int64_t nb = i * kp1;
+                const int64_t kc_cap = std::min<int64_t>(k_cand, 32);
+                for (int64_t m = 0; m < lim; ++m) {
+                    const int64_t j = nn[nb + m];
+                    if (j == i) continue;
+                    const int32_t cj = dom_c[static_cast<size_t>(j)];
+                    if (cj <= 0 || dom_p[static_cast<size_t>(j)] < 0.25) continue;
+                    bool present = false;
+                    for (int64_t s = 0; s < k_cand; ++s) {
+                        if (ncand[base + s] == cj) { present = true; break; }
+                    }
+                    if (present) continue;
+                    int64_t worst_s = -1;
+                    double worst_p = 0.05;
+                    for (int64_t s = 0; s < kc_cap; ++s) {
+                        const int32_t cs = ncand[base + s];
+                        if (cs == pi && pi > 0 && active[pi - 1]) continue;
+                        if (slot_p[s] < worst_p) {
+                            worst_p = slot_p[s];
+                            worst_s = s;
+                        }
+                    }
+                    if (worst_s >= 0) {
+                        ncand[base + worst_s] = cj;
+                        if (dom_hs[static_cast<size_t>(j)] && dom_ds[static_cast<size_t>(j)] < 1e8) {
+                            nds[base + worst_s] = dom_ds[static_cast<size_t>(j)] + d_nn[nb + m];
+                            nhs[base + worst_s] = true;
+                        } else {
+                            nds[base + worst_s] = kHuge;
+                            nhs[base + worst_s] = false;
+                        }
+                        npfg[base + worst_s] = 0.0;
+                        slot_p[worst_s] = dom_p[static_cast<size_t>(j)] * 0.2;
+                    }
                 }
             }
-        }
+        });
     }
     return {ncand_arr, nds_arr, nhs_arr, npfg_arr};
 }
 
 // 8. Leave-one-out isotropic Gaussian KDE of cell and background posteriors.
+template<class IndexArray>
 std::pair<py::array_t<double>, py::array_t<double>> compute_kde_support(
-    const ArrI64& nn_arr,
+    const IndexArray& nn_arr,
     const ArrF64& d_nn_arr,
     const ArrF64& w_arr,
     const ArrI32& cand_arr,
@@ -627,7 +635,7 @@ std::pair<py::array_t<double>, py::array_t<double>> compute_kde_support(
     const int64_t n = cand_arr.shape(0);
     const int64_t k_cand = cand_arr.shape(1);
     const int64_t kp1 = nn_arr.shape(1);
-    const int64_t* nn = nn_arr.data();
+    const auto* nn = nn_arr.data();
     const double* d_nn = d_nn_arr.data();
     const double* w = w_arr.data();
     const int32_t* cand = cand_arr.data();
@@ -647,64 +655,62 @@ std::pair<py::array_t<double>, py::array_t<double>> compute_kde_support(
 
     {
         py::gil_scoped_release release;
-#ifdef _OPENMP
-#pragma omp parallel for schedule(static) num_threads(nt)
-#endif
-        for (int64_t i = 0; i < n; ++i) {
-            const int64_t cb = i * k_cand;
-            const size_t tb = static_cast<size_t>(i) * 3;
-            for (int t = 0; t < k_top; ++t) {
-                double bp = -1.0;
-                int32_t bc = 0;
-                for (int64_t s = 0; s < k_cand; ++s) {
-                    const int32_t cs = cand[cb + s];
-                    if (cs <= 0) continue;
-                    bool used = false;
-                    for (int u = 0; u < t; ++u) {
-                        if (top_c[tb + u] == cs) { used = true; break; }
+        slices(nt, 0, n, [&](int64_t row_begin, int64_t row_end) {
+            for (int64_t i = row_begin; i < row_end; ++i) {
+                const int64_t cb = i * k_cand;
+                const size_t tb = static_cast<size_t>(i) * 3;
+                for (int t = 0; t < k_top; ++t) {
+                    double bp = -1.0;
+                    int32_t bc = 0;
+                    for (int64_t s = 0; s < k_cand; ++s) {
+                        const int32_t cs = cand[cb + s];
+                        if (cs <= 0) continue;
+                        bool used = false;
+                        for (int u = 0; u < t; ++u) {
+                            if (top_c[tb + u] == cs) { used = true; break; }
+                        }
+                        if (!used && pfg[cb + s] > bp) {
+                            bp = pfg[cb + s];
+                            bc = cs;
+                        }
                     }
-                    if (!used && pfg[cb + s] > bp) {
-                        bp = pfg[cb + s];
-                        bc = cs;
+                    if (bp > 0.0) {
+                        top_c[tb + t] = bc;
+                        top_p[tb + t] = bp;
                     }
-                }
-                if (bp > 0.0) {
-                    top_c[tb + t] = bc;
-                    top_p[tb + t] = bp;
                 }
             }
-        }
+        });
 
-#ifdef _OPENMP
-#pragma omp parallel for schedule(static) num_threads(nt)
-#endif
-        for (int64_t i = 0; i < n; ++i) {
-            const int64_t cb = i * k_cand;
-            const int64_t nb = i * kp1;
-            for (int64_t s = 0; s < k_cand; ++s) kdefg[cb + s] = 0.0;
-            double zsum = 0.0;
-            for (int64_t m = 0; m < kp1; ++m) {
-                const int64_t j = nn[nb + m];
-                if (j == i) continue;
-                const double dd = d_nn[nb + m];
-                const double kw = w[j] * std::exp(-dd * dd * inv_2h2);
-                zsum += kw;
-                const size_t tb = static_cast<size_t>(j) * 3;
-                for (int t = 0; t < k_top; ++t) {
-                    const int32_t cj = top_c[tb + t];
-                    if (cj <= 0) break;
-                    const double pj = top_p[tb + t];
-                    if (pj <= 1e-4) break;
-                    for (int64_t s = 0; s < k_cand; ++s) {
-                        if (cand[cb + s] == cj) {
-                            kdefg[cb + s] += kw * pj;
-                            break;
+        slices(nt, 0, n, [&](int64_t row_begin, int64_t row_end) {
+            for (int64_t i = row_begin; i < row_end; ++i) {
+                const int64_t cb = i * k_cand;
+                const int64_t nb = i * kp1;
+                for (int64_t s = 0; s < k_cand; ++s) kdefg[cb + s] = 0.0;
+                double zsum = 0.0;
+                for (int64_t m = 0; m < kp1; ++m) {
+                    const int64_t j = nn[nb + m];
+                    if (j == i) continue;
+                    const double dd = d_nn[nb + m];
+                    const double kw = w[j] * std::exp(-dd * dd * inv_2h2);
+                    zsum += kw;
+                    const size_t tb = static_cast<size_t>(j) * 3;
+                    for (int t = 0; t < k_top; ++t) {
+                        const int32_t cj = top_c[tb + t];
+                        if (cj <= 0) break;
+                        const double pj = top_p[tb + t];
+                        if (pj <= 1e-4) break;
+                        for (int64_t s = 0; s < k_cand; ++s) {
+                            if (cand[cb + s] == cj) {
+                                kdefg[cb + s] += kw * pj;
+                                break;
+                            }
                         }
                     }
                 }
+                kdez[i] = zsum;
             }
-            kdez[i] = zsum;
-        }
+        });
     }
     return {kdefg_arr, kdez_arr};
 }
@@ -811,104 +817,103 @@ std::pair<py::array_t<double>, py::array_t<double>> compute_log_affinities(
 
     {
         py::gil_scoped_release release;
-#ifdef _OPENMP
-#pragma omp parallel for schedule(static) num_threads(nt)
-#endif
-        for (int64_t i = 0; i < n; ++i) {
-            const int32_t gi = g[i];
-            const double wi = w[i];
-            const int32_t pi = prior[i];
-            const bool is_nuc = (pi > 0);
-            const double log_pbg = std::log(std::max(pbg[gi], kEps));
-            const double log_lam_hat = log_lam_med + r_dens * (std::log(std::max(lam[i], kEps)) - log_lam_med);
-            const double base_fg = (log_lam_hat - std::log(std::max(lam_bg_vec[i], kEps))) + bf_gate_vec[i];
+        slices(nt, 0, n, [&](int64_t row_begin, int64_t row_end) {
+            for (int64_t i = row_begin; i < row_end; ++i) {
+                const int32_t gi = g[i];
+                const double wi = w[i];
+                const int32_t pi = prior[i];
+                const bool is_nuc = (pi > 0);
+                const double log_pbg = std::log(std::max(pbg[gi], kEps));
+                const double log_lam_hat = log_lam_med + r_dens * (std::log(std::max(lam[i], kEps)) - log_lam_med);
+                const double base_fg = (log_lam_hat - std::log(std::max(lam_bg_vec[i], kEps))) + bf_gate_vec[i];
 
-            const double kz = use_kde ? std::max(kdez[i], kEps) : 1.0;
-            const double alp_kde = kde_smooth * kz;
-            double kdefg_max = 0.0;
-            if (use_kde) {
-                const int64_t cb0 = i * k_cand;
-                for (int64_t s0 = 0; s0 < k_cand; ++s0) {
-                    const int32_t c0 = cand[cb0 + s0];
-                    if (c0 > 0 && active[c0 - 1] && kdefg[cb0 + s0] > kdefg_max) {
-                        kdefg_max = kdefg[cb0 + s0];
+                const double kz = use_kde ? std::max(kdez[i], kEps) : 1.0;
+                const double alp_kde = kde_smooth * kz;
+                double kdefg_max = 0.0;
+                if (use_kde) {
+                    const int64_t cb0 = i * k_cand;
+                    for (int64_t s0 = 0; s0 < k_cand; ++s0) {
+                        const int32_t c0 = cand[cb0 + s0];
+                        if (c0 > 0 && active[c0 - 1] && kdefg[cb0 + s0] > kdefg_max) {
+                            kdefg_max = kdefg[cb0 + s0];
+                        }
                     }
                 }
-            }
-            L0[i] = 0.0;
+                L0[i] = 0.0;
 
-            const double xi0 = coords[i * dim + 0];
-            const double xi1 = coords[i * dim + 1];
-            const double xi2 = (dim == 3) ? coords[i * dim + 2] : 0.0;
-            const double m_ng = mnuc_g[gi];
-            const double m_cg = mcyto_g[gi];
-            const double m_comp_g = is_nuc ? m_ng : m_cg;
-            const double z_fg_comp = is_nuc ? z_fg_n : z_fg_c;
-            const double log_pavg_c = use_gene
-                ? std::log(std::max((pavg[gi] * m_comp_g) / std::max(z_fg_comp, kEps), kEps))
-                : 0.0;
-            const double bg_gi = use_gene ? beta_g[gi] : 0.0;
-
-            const int64_t cb = i * k_cand;
-            for (int64_t s = 0; s < k_cand; ++s) {
-                const int32_t c = cand[cb + s];
-                if (c <= 0) { Lfg[cb + s] = kNegHuge; continue; }
-                const int32_t ci = c - 1;
-                if (!active[ci]) { Lfg[cb + s] = kNegHuge; continue; }
-
-                const double* muc = &mu[static_cast<int64_t>(ci) * dim];
-                const double* prc = &prec[static_cast<int64_t>(ci) * dd];
-                const double dx0 = xi0 - muc[0];
-                const double dx1 = xi1 - muc[1];
-                double d2_mah;
-                if (dim == 2) {
-                    d2_mah = dx0 * (prc[0] * dx0 + prc[1] * dx1)
-                           + dx1 * (prc[2] * dx0 + prc[3] * dx1);
-                } else {
-                    const double dx2 = xi2 - muc[2];
-                    d2_mah = dx0 * (prc[0] * dx0 + prc[1] * dx1 + prc[2] * dx2)
-                           + dx1 * (prc[3] * dx0 + prc[4] * dx1 + prc[5] * dx2)
-                           + dx2 * (prc[6] * dx0 + prc[7] * dx1 + prc[8] * dx2);
-                }
-                const double term_mah = -0.5 * d2_mah - 0.25 * (logdet[ci] - logdet_ref);
-                double term_spatial = term_mah;
-                if (w_surf > 1e-6 && ds[cb + s] < 1e8) {
-                    const double dsv = ds[cb + s];
-                    double sp_pen = 0.0;
-                    const double sp_tau = surf_tau_vec[ci];
-                    if (sp_tau > 0.0) {
-                        const double sp_x = (dsv - surf_w_vec[ci]) / std::max(sp_tau, 1e-4);
-                        sp_pen = (sp_x > 0.0 ? (sp_x + std::log1p(std::exp(-sp_x))) : std::log1p(std::exp(sp_x)));
-                    }
-                    const double term_surf = (surf_off_vec[ci] - dsv * surf_eta_vec[ci]) - sp_pen;
-                    term_spatial = w_surf * term_surf + (1.0 - w_surf) * term_mah;
-                }
-
-                const double term_kde = use_kde
-                    ? std::log((kdefg[cb + s] + alp_kde) / (kdefg_max + alp_kde))
+                const double xi0 = coords[i * dim + 0];
+                const double xi1 = coords[i * dim + 1];
+                const double xi2 = (dim == 3) ? coords[i * dim + 2] : 0.0;
+                const double m_ng = mnuc_g[gi];
+                const double m_cg = mcyto_g[gi];
+                const double m_comp_g = is_nuc ? m_ng : m_cg;
+                const double z_fg_comp = is_nuc ? z_fg_n : z_fg_c;
+                const double log_pavg_c = use_gene
+                    ? std::log(std::max((pavg[gi] * m_comp_g) / std::max(z_fg_comp, kEps), kEps))
                     : 0.0;
+                const double bg_gi = use_gene ? beta_g[gi] : 0.0;
 
-                double term_gene = 0.0;
-                if (use_gene) {
-                    const double* qc = &qtype[static_cast<int64_t>(ci) * k_types];
-                    double mu_cg = 0.0;
-                    for (int64_t k = 0; k < k_types; ++k) {
-                        mu_cg += qc[k] * phitype[k * n_genes + gi];
+                const int64_t cb = i * k_cand;
+                for (int64_t s = 0; s < k_cand; ++s) {
+                    const int32_t c = cand[cb + s];
+                    if (c <= 0) { Lfg[cb + s] = kNegHuge; continue; }
+                    const int32_t ci = c - 1;
+                    if (!active[ci]) { Lfg[cb + s] = kNegHuge; continue; }
+
+                    const double* muc = &mu[static_cast<int64_t>(ci) * dim];
+                    const double* prc = &prec[static_cast<int64_t>(ci) * dd];
+                    const double dx0 = xi0 - muc[0];
+                    const double dx1 = xi1 - muc[1];
+                    double d2_mah;
+                    if (dim == 2) {
+                        d2_mah = dx0 * (prc[0] * dx0 + prc[1] * dx1)
+                               + dx1 * (prc[2] * dx0 + prc[3] * dx1);
+                    } else {
+                        const double dx2 = xi2 - muc[2];
+                        d2_mah = dx0 * (prc[0] * dx0 + prc[1] * dx1 + prc[2] * dx2)
+                               + dx1 * (prc[3] * dx0 + prc[4] * dx1 + prc[5] * dx2)
+                               + dx2 * (prc[6] * dx0 + prc[7] * dx1 + prc[8] * dx2);
                     }
-                    const double n_cg = csr_lookup(indptr, indices, data, ci, gi);
-                    const double loo = wi * pprev[cb + s];
-                    const double n_cg_loo = std::max(0.0, n_cg - loo);
-                    const double n_tot_loo = std::max(0.0, cell_mn[ci] + cell_mc[ci] - loo);
-                    const double theta_cg = (n_cg_loo + alpha_within * mu_cg) / std::max(n_tot_loo + alpha_within, kEps);
-                    const double z_norm = is_nuc ? cell_zn[ci] : cell_zc[ci];
-                    const double p_cg = (theta_cg * m_comp_g) / std::max(z_norm, kEps);
-                    term_gene = wi * ((log_pavg_c - log_pbg) + bg_gi * (std::log(std::max(p_cg, kEps)) - log_pavg_c));
-                }
+                    const double term_mah = -0.5 * d2_mah - 0.25 * (logdet[ci] - logdet_ref);
+                    double term_spatial = term_mah;
+                    if (w_surf > 1e-6 && ds[cb + s] < 1e8) {
+                        const double dsv = ds[cb + s];
+                        double sp_pen = 0.0;
+                        const double sp_tau = surf_tau_vec[ci];
+                        if (sp_tau > 0.0) {
+                            const double sp_x = (dsv - surf_w_vec[ci]) / std::max(sp_tau, 1e-4);
+                            sp_pen = (sp_x > 0.0 ? (sp_x + std::log1p(std::exp(-sp_x))) : std::log1p(std::exp(sp_x)));
+                        }
+                        const double term_surf = (surf_off_vec[ci] - dsv * surf_eta_vec[ci]) - sp_pen;
+                        term_spatial = w_surf * term_surf + (1.0 - w_surf) * term_mah;
+                    }
 
-                const double term_prior = (pi == c) ? b_prior_bonus : 0.0;
-                Lfg[cb + s] = base_fg + term_spatial + term_kde + term_gene + term_prior;
+                    const double term_kde = use_kde
+                        ? std::log((kdefg[cb + s] + alp_kde) / (kdefg_max + alp_kde))
+                        : 0.0;
+
+                    double term_gene = 0.0;
+                    if (use_gene) {
+                        const double* qc = &qtype[static_cast<int64_t>(ci) * k_types];
+                        double mu_cg = 0.0;
+                        for (int64_t k = 0; k < k_types; ++k) {
+                            mu_cg += qc[k] * phitype[k * n_genes + gi];
+                        }
+                        const double n_cg = csr_lookup(indptr, indices, data, ci, gi);
+                        const double loo = wi * pprev[cb + s];
+                        const double n_cg_loo = std::max(0.0, n_cg - loo);
+                        const double n_tot_loo = std::max(0.0, cell_mn[ci] + cell_mc[ci] - loo);
+                        const double theta_cg = (n_cg_loo + alpha_within * mu_cg) / std::max(n_tot_loo + alpha_within, kEps);
+                        const double z_norm = is_nuc ? cell_zn[ci] : cell_zc[ci];
+                        const double p_cg = (theta_cg * m_comp_g) / std::max(z_norm, kEps);
+                        term_gene = wi * ((log_pavg_c - log_pbg) + bg_gi * (std::log(std::max(p_cg, kEps)) - log_pavg_c));
+                    }
+
+                    const double term_prior = (pi == c) ? b_prior_bonus : 0.0;
+                    Lfg[cb + s] = base_fg + term_spatial + term_kde + term_gene + term_prior;
+                }
             }
-        }
+        });
     }
     return {L0_arr, Lfg_arr};
 }
@@ -961,42 +966,41 @@ solve_unbalanced_sinkhorn(
     }
 
     auto row_update = [&]() {
-#ifdef _OPENMP
-#pragma omp parallel for schedule(static) num_threads(nt)
-#endif
-        for (int64_t i = 0; i < n; ++i) {
-            const int64_t cb = i * k_cand;
-            double mx = L0[i];
-            for (int64_t s = 0; s < k_cand; ++s) {
-                const int32_t c = cand[cb + s];
-                if (c > 0) {
-                    const double val = Lfg[cb + s] + v[c - 1];
-                    if (val > mx) mx = val;
+        slices(nt, 0, n, [&](int64_t row_begin, int64_t row_end) {
+            for (int64_t i = row_begin; i < row_end; ++i) {
+                const int64_t cb = i * k_cand;
+                double mx = L0[i];
+                for (int64_t s = 0; s < k_cand; ++s) {
+                    const int32_t c = cand[cb + s];
+                    if (c > 0) {
+                        const double val = Lfg[cb + s] + v[c - 1];
+                        if (val > mx) mx = val;
+                    }
                 }
-            }
-            const double e0 = std::exp(L0[i] - mx);
-            double ssum = e0;
-            for (int64_t s = 0; s < k_cand; ++s) {
-                const int32_t c = cand[cb + s];
-                if (c > 0) {
-                    const double val = Lfg[cb + s] + v[c - 1] - mx;
-                    if (val > -60.0) {
-                        const double e = std::exp(val);
-                        Pfg[cb + s] = e;
-                        ssum += e;
+                const double e0 = std::exp(L0[i] - mx);
+                double ssum = e0;
+                for (int64_t s = 0; s < k_cand; ++s) {
+                    const int32_t c = cand[cb + s];
+                    if (c > 0) {
+                        const double val = Lfg[cb + s] + v[c - 1] - mx;
+                        if (val > -60.0) {
+                            const double e = std::exp(val);
+                            Pfg[cb + s] = e;
+                            ssum += e;
+                        } else {
+                            Pfg[cb + s] = 0.0;
+                        }
                     } else {
                         Pfg[cb + s] = 0.0;
                     }
-                } else {
-                    Pfg[cb + s] = 0.0;
+                }
+                const double inv_s = 1.0 / std::max(ssum, 1e-300);
+                P0[i] = e0 * inv_s;
+                for (int64_t s = 0; s < k_cand; ++s) {
+                    if (Pfg[cb + s] > 0.0) Pfg[cb + s] *= inv_s;
                 }
             }
-            const double inv_s = 1.0 / std::max(ssum, 1e-300);
-            P0[i] = e0 * inv_s;
-            for (int64_t s = 0; s < k_cand; ++s) {
-                if (Pfg[cb + s] > 0.0) Pfg[cb + s] *= inv_s;
-            }
-        }
+        });
     };
 
     int n_it = 0;
@@ -1162,95 +1166,94 @@ accumulate_moments_and_gaussians(
             }
         }
 
-#ifdef _OPENMP
-#pragma omp parallel for schedule(static) num_threads(nt)
-#endif
-        for (int64_t ci = 0; ci < n_cells; ++ci) {
-            const double mass = mn[ci] + mc[ci];
-            if (do_prune) {
-                const double floor_m = (ci < n_pr) ? min_mass_pr : min_cell_mass;
-                if (mass < floor_m) active[ci] = false;
-            }
-            const double* mi = &mu_init[ci * dim];
-            double* mo = &mu[ci * dim];
-            double* po = &prec[ci * dd];
-            if (!active[ci] || mass <= 1e-6) {
-                for (int64_t d = 0; d < dim; ++d) mo[d] = mi[d];
-                for (int64_t t = 0; t < dd; ++t) po[t] = 0.0;
-                for (int64_t d = 0; d < dim; ++d) po[d * dim + d] = 1.0 / var0;
-                logdet[ci] = static_cast<double>(dim) * std::log(var0);
-                continue;
-            }
-            const double* sxi = &sx[static_cast<size_t>(ci * dim)];
-            const double* sxxi = &sxx[static_cast<size_t>(ci * dd)];
-            for (int64_t d = 0; d < dim; ++d) {
-                mo[d] = mi[d] + sxi[d] / (mass + w_init);
-            }
-            const double inv_m = 1.0 / mass;
-            const double inv_tot = 1.0 / (mass + nu0);
-            if (dim == 2) {
-                const double mx0 = sxi[0] * inv_m;
-                const double mx1 = sxi[1] * inv_m;
-                const double a = (sxxi[0] - mass * mx0 * mx0 + nu0 * var0) * inv_tot;
-                const double b = (sxxi[1] - mass * mx0 * mx1) * inv_tot;
-                const double d = (sxxi[3] - mass * mx1 * mx1 + nu0 * var0) * inv_tot;
-                const double tr = 0.5 * (a + d);
-                const double diff = 0.5 * (a - d);
-                const double rad = std::hypot(diff, b);
-                double l1 = std::clamp(tr - rad, ev_lo, ev_hi);
-                double l2 = std::clamp(tr + rad, ev_lo, ev_hi);
-                double c, s;
-                if (rad <= 1e-15 * (tr + 1e-30)) {
-                    c = 1.0; s = 0.0;
-                } else if (diff >= 0.0) {
-                    const double vx = diff + rad;
-                    const double vy = b;
-                    const double inv_n = 1.0 / std::hypot(vx, vy);
-                    c = vx * inv_n; s = vy * inv_n;
-                    // (c, s) corresponds to l2; (-s, c) to l1
-                    std::swap(l1, l2);
-                } else {
-                    const double vx = -b;
-                    const double vy = diff - rad;
-                    const double inv_n = 1.0 / std::hypot(vx, vy);
-                    c = vx * inv_n; s = vy * inv_n;
-                    // (c, s) corresponds to l2; (-s, c) to l1
-                    std::swap(l1, l2);
+        slices(nt, 0, n_cells, [&](int64_t row_begin, int64_t row_end) {
+            for (int64_t ci = row_begin; ci < row_end; ++ci) {
+                const double mass = mn[ci] + mc[ci];
+                if (do_prune) {
+                    const double floor_m = (ci < n_pr) ? min_mass_pr : min_cell_mass;
+                    if (mass < floor_m) active[ci] = false;
                 }
-                const double il1 = 1.0 / l1;
-                const double il2 = 1.0 / l2;
-                po[0] = il1 * c * c + il2 * s * s;
-                po[1] = (il1 - il2) * c * s;
-                po[2] = po[1];
-                po[3] = il1 * s * s + il2 * c * c;
-                logdet[ci] = std::log(l1) + std::log(l2);
-            } else {
-                const double mx0 = sxi[0] * inv_m;
-                const double mx1 = sxi[1] * inv_m;
-                const double mx2 = sxi[2] * inv_m;
-                double C[3][3];
-                C[0][0] = (sxxi[0] - mass * mx0 * mx0 + nu0 * var0) * inv_tot;
-                C[0][1] = (sxxi[1] - mass * mx0 * mx1) * inv_tot;
-                C[0][2] = (sxxi[2] - mass * mx0 * mx2) * inv_tot;
-                C[1][0] = C[0][1];
-                C[1][1] = (sxxi[4] - mass * mx1 * mx1 + nu0 * var0) * inv_tot;
-                C[1][2] = (sxxi[5] - mass * mx1 * mx2) * inv_tot;
-                C[2][0] = C[0][2];
-                C[2][1] = C[1][2];
-                C[2][2] = (sxxi[8] - mass * mx2 * mx2 + nu0 * var0) * inv_tot;
-                double ev[3], V[3][3];
-                sym_eigh_3x3(C, ev, V);
-                for (int k = 0; k < 3; ++k) ev[k] = std::clamp(ev[k], ev_lo, ev_hi);
-                for (int r = 0; r < 3; ++r) {
-                    for (int c = 0; c < 3; ++c) {
-                        po[r * 3 + c] = V[r][0] * V[c][0] / ev[0]
-                                      + V[r][1] * V[c][1] / ev[1]
-                                      + V[r][2] * V[c][2] / ev[2];
+                const double* mi = &mu_init[ci * dim];
+                double* mo = &mu[ci * dim];
+                double* po = &prec[ci * dd];
+                if (!active[ci] || mass <= 1e-6) {
+                    for (int64_t d = 0; d < dim; ++d) mo[d] = mi[d];
+                    for (int64_t t = 0; t < dd; ++t) po[t] = 0.0;
+                    for (int64_t d = 0; d < dim; ++d) po[d * dim + d] = 1.0 / var0;
+                    logdet[ci] = static_cast<double>(dim) * std::log(var0);
+                    continue;
+                }
+                const double* sxi = &sx[static_cast<size_t>(ci * dim)];
+                const double* sxxi = &sxx[static_cast<size_t>(ci * dd)];
+                for (int64_t d = 0; d < dim; ++d) {
+                    mo[d] = mi[d] + sxi[d] / (mass + w_init);
+                }
+                const double inv_m = 1.0 / mass;
+                const double inv_tot = 1.0 / (mass + nu0);
+                if (dim == 2) {
+                    const double mx0 = sxi[0] * inv_m;
+                    const double mx1 = sxi[1] * inv_m;
+                    const double a = (sxxi[0] - mass * mx0 * mx0 + nu0 * var0) * inv_tot;
+                    const double b = (sxxi[1] - mass * mx0 * mx1) * inv_tot;
+                    const double d = (sxxi[3] - mass * mx1 * mx1 + nu0 * var0) * inv_tot;
+                    const double tr = 0.5 * (a + d);
+                    const double diff = 0.5 * (a - d);
+                    const double rad = std::hypot(diff, b);
+                    double l1 = std::clamp(tr - rad, ev_lo, ev_hi);
+                    double l2 = std::clamp(tr + rad, ev_lo, ev_hi);
+                    double c, s;
+                    if (rad <= 1e-15 * (tr + 1e-30)) {
+                        c = 1.0; s = 0.0;
+                    } else if (diff >= 0.0) {
+                        const double vx = diff + rad;
+                        const double vy = b;
+                        const double inv_n = 1.0 / std::hypot(vx, vy);
+                        c = vx * inv_n; s = vy * inv_n;
+                        // (c, s) corresponds to l2; (-s, c) to l1
+                        std::swap(l1, l2);
+                    } else {
+                        const double vx = -b;
+                        const double vy = diff - rad;
+                        const double inv_n = 1.0 / std::hypot(vx, vy);
+                        c = vx * inv_n; s = vy * inv_n;
+                        // (c, s) corresponds to l2; (-s, c) to l1
+                        std::swap(l1, l2);
                     }
+                    const double il1 = 1.0 / l1;
+                    const double il2 = 1.0 / l2;
+                    po[0] = il1 * c * c + il2 * s * s;
+                    po[1] = (il1 - il2) * c * s;
+                    po[2] = po[1];
+                    po[3] = il1 * s * s + il2 * c * c;
+                    logdet[ci] = std::log(l1) + std::log(l2);
+                } else {
+                    const double mx0 = sxi[0] * inv_m;
+                    const double mx1 = sxi[1] * inv_m;
+                    const double mx2 = sxi[2] * inv_m;
+                    double C[3][3];
+                    C[0][0] = (sxxi[0] - mass * mx0 * mx0 + nu0 * var0) * inv_tot;
+                    C[0][1] = (sxxi[1] - mass * mx0 * mx1) * inv_tot;
+                    C[0][2] = (sxxi[2] - mass * mx0 * mx2) * inv_tot;
+                    C[1][0] = C[0][1];
+                    C[1][1] = (sxxi[4] - mass * mx1 * mx1 + nu0 * var0) * inv_tot;
+                    C[1][2] = (sxxi[5] - mass * mx1 * mx2) * inv_tot;
+                    C[2][0] = C[0][2];
+                    C[2][1] = C[1][2];
+                    C[2][2] = (sxxi[8] - mass * mx2 * mx2 + nu0 * var0) * inv_tot;
+                    double ev[3], V[3][3];
+                    sym_eigh_3x3(C, ev, V);
+                    for (int k = 0; k < 3; ++k) ev[k] = std::clamp(ev[k], ev_lo, ev_hi);
+                    for (int r = 0; r < 3; ++r) {
+                        for (int c = 0; c < 3; ++c) {
+                            po[r * 3 + c] = V[r][0] * V[c][0] / ev[0]
+                                          + V[r][1] * V[c][1] / ev[1]
+                                          + V[r][2] * V[c][2] / ev[2];
+                        }
+                    }
+                    logdet[ci] = std::log(ev[0]) + std::log(ev[1]) + std::log(ev[2]);
                 }
-                logdet[ci] = std::log(ev[0]) + std::log(ev[1]) + std::log(ev[2]);
             }
-        }
+        });
     }
     return {mn_arr, mc_arr, mu_arr, prec_arr, logdet_arr};
 }
@@ -1349,40 +1352,39 @@ build_cell_gene_csr(
                 }
             }
         }
-#ifdef _OPENMP
-#pragma omp parallel for schedule(static) num_threads(nt)
-#endif
-        for (int64_t ci = 0; ci < n_cells; ++ci) {
-            const int64_t s0 = offsets[static_cast<size_t>(ci)];
-            const int64_t s1 = offsets[static_cast<size_t>(ci + 1)];
-            const int64_t len = s1 - s0;
-            if (len == 0) continue;
-            if (len == 1) { out_counts[static_cast<size_t>(ci)] = 1; continue; }
-            std::vector<int64_t> ord(static_cast<size_t>(len));
-            for (int64_t t = 0; t < len; ++t) ord[static_cast<size_t>(t)] = s0 + t;
-            std::stable_sort(ord.begin(), ord.end(), [&](int64_t a, int64_t b) {
-                return tmp_col[static_cast<size_t>(a)] < tmp_col[static_cast<size_t>(b)];
-            });
-            std::vector<int32_t> sc(static_cast<size_t>(len));
-            std::vector<double> sv(static_cast<size_t>(len));
-            for (int64_t t = 0; t < len; ++t) {
-                sc[static_cast<size_t>(t)] = tmp_col[static_cast<size_t>(ord[static_cast<size_t>(t)])];
-                sv[static_cast<size_t>(t)] = tmp_val[static_cast<size_t>(ord[static_cast<size_t>(t)])];
-            }
-            int32_t wpos = 0;
-            tmp_col[static_cast<size_t>(s0)] = sc[0];
-            tmp_val[static_cast<size_t>(s0)] = sv[0];
-            for (int64_t t = 1; t < len; ++t) {
-                if (sc[static_cast<size_t>(t)] == tmp_col[static_cast<size_t>(s0 + wpos)]) {
-                    tmp_val[static_cast<size_t>(s0 + wpos)] += sv[static_cast<size_t>(t)];
-                } else {
-                    ++wpos;
-                    tmp_col[static_cast<size_t>(s0 + wpos)] = sc[static_cast<size_t>(t)];
-                    tmp_val[static_cast<size_t>(s0 + wpos)] = sv[static_cast<size_t>(t)];
+        slices(nt, 0, n_cells, [&](int64_t row_begin, int64_t row_end) {
+            for (int64_t ci = row_begin; ci < row_end; ++ci) {
+                const int64_t s0 = offsets[static_cast<size_t>(ci)];
+                const int64_t s1 = offsets[static_cast<size_t>(ci + 1)];
+                const int64_t len = s1 - s0;
+                if (len == 0) continue;
+                if (len == 1) { out_counts[static_cast<size_t>(ci)] = 1; continue; }
+                std::vector<int64_t> ord(static_cast<size_t>(len));
+                for (int64_t t = 0; t < len; ++t) ord[static_cast<size_t>(t)] = s0 + t;
+                std::stable_sort(ord.begin(), ord.end(), [&](int64_t a, int64_t b) {
+                    return tmp_col[static_cast<size_t>(a)] < tmp_col[static_cast<size_t>(b)];
+                });
+                std::vector<int32_t> sc(static_cast<size_t>(len));
+                std::vector<double> sv(static_cast<size_t>(len));
+                for (int64_t t = 0; t < len; ++t) {
+                    sc[static_cast<size_t>(t)] = tmp_col[static_cast<size_t>(ord[static_cast<size_t>(t)])];
+                    sv[static_cast<size_t>(t)] = tmp_val[static_cast<size_t>(ord[static_cast<size_t>(t)])];
                 }
+                int32_t wpos = 0;
+                tmp_col[static_cast<size_t>(s0)] = sc[0];
+                tmp_val[static_cast<size_t>(s0)] = sv[0];
+                for (int64_t t = 1; t < len; ++t) {
+                    if (sc[static_cast<size_t>(t)] == tmp_col[static_cast<size_t>(s0 + wpos)]) {
+                        tmp_val[static_cast<size_t>(s0 + wpos)] += sv[static_cast<size_t>(t)];
+                    } else {
+                        ++wpos;
+                        tmp_col[static_cast<size_t>(s0 + wpos)] = sc[static_cast<size_t>(t)];
+                        tmp_val[static_cast<size_t>(s0 + wpos)] = sv[static_cast<size_t>(t)];
+                    }
+                }
+                out_counts[static_cast<size_t>(ci)] = wpos + 1;
             }
-            out_counts[static_cast<size_t>(ci)] = wpos + 1;
-        }
+        });
     }
 
     py::array_t<int32_t> indptr_arr(n_cells + 1);
@@ -1399,17 +1401,16 @@ build_cell_gene_csr(
 
     {
         py::gil_scoped_release release;
-#ifdef _OPENMP
-#pragma omp parallel for schedule(static) num_threads(nt)
-#endif
-        for (int64_t ci = 0; ci < n_cells; ++ci) {
-            const int32_t cnt = out_counts[static_cast<size_t>(ci)];
-            if (cnt == 0) continue;
-            const int64_t src_off = offsets[static_cast<size_t>(ci)];
-            const int32_t dst_off = indptr[ci];
-            std::memcpy(indices + dst_off, tmp_col.data() + src_off, static_cast<size_t>(cnt) * sizeof(int32_t));
-            std::memcpy(data + dst_off, tmp_val.data() + src_off, static_cast<size_t>(cnt) * sizeof(double));
-        }
+        slices(nt, 0, n_cells, [&](int64_t row_begin, int64_t row_end) {
+            for (int64_t ci = row_begin; ci < row_end; ++ci) {
+                const int32_t cnt = out_counts[static_cast<size_t>(ci)];
+                if (cnt == 0) continue;
+                const int64_t src_off = offsets[static_cast<size_t>(ci)];
+                const int32_t dst_off = indptr[ci];
+                std::memcpy(indices + dst_off, tmp_col.data() + src_off, static_cast<size_t>(cnt) * sizeof(int32_t));
+                std::memcpy(data + dst_off, tmp_val.data() + src_off, static_cast<size_t>(cnt) * sizeof(double));
+            }
+        });
     }
     return {indptr_arr, indices_arr, data_arr};
 }
@@ -1471,35 +1472,34 @@ void remap_merged_candidates(
 
     {
         py::gil_scoped_release release;
-#ifdef _OPENMP
-#pragma omp parallel for schedule(static) num_threads(nt)
-#endif
-        for (int64_t i = 0; i < n; ++i) {
-            const int64_t cb = i * k_cand;
-            for (int64_t s = 0; s < k_cand; ++s) {
-                const int32_t c = cand[cb + s];
-                if (c <= 0) continue;
-                const int32_t rc = static_cast<int32_t>(parent[c - 1] + 1);
-                if (rc == c) continue;
-                int64_t found = -1;
-                for (int64_t t = 0; t < k_cand; ++t) {
-                    if (cand[cb + t] == rc) { found = t; break; }
-                }
-                if (found >= 0) {
-                    pfg[cb + found] += pfg[cb + s];
-                    if (hs[cb + s] && ((!hs[cb + found]) || ds[cb + s] < ds[cb + found])) {
-                        ds[cb + found] = ds[cb + s];
-                        hs[cb + found] = true;
+        slices(nt, 0, n, [&](int64_t row_begin, int64_t row_end) {
+            for (int64_t i = row_begin; i < row_end; ++i) {
+                const int64_t cb = i * k_cand;
+                for (int64_t s = 0; s < k_cand; ++s) {
+                    const int32_t c = cand[cb + s];
+                    if (c <= 0) continue;
+                    const int32_t rc = static_cast<int32_t>(parent[c - 1] + 1);
+                    if (rc == c) continue;
+                    int64_t found = -1;
+                    for (int64_t t = 0; t < k_cand; ++t) {
+                        if (cand[cb + t] == rc) { found = t; break; }
                     }
-                    cand[cb + s] = 0;
-                    pfg[cb + s] = 0.0;
-                    ds[cb + s] = kHuge;
-                    hs[cb + s] = false;
-                } else {
-                    cand[cb + s] = rc;
+                    if (found >= 0) {
+                        pfg[cb + found] += pfg[cb + s];
+                        if (hs[cb + s] && ((!hs[cb + found]) || ds[cb + s] < ds[cb + found])) {
+                            ds[cb + found] = ds[cb + s];
+                            hs[cb + found] = true;
+                        }
+                        cand[cb + s] = 0;
+                        pfg[cb + s] = 0.0;
+                        ds[cb + s] = kHuge;
+                        hs[cb + s] = false;
+                    } else {
+                        cand[cb + s] = rc;
+                    }
                 }
             }
-        }
+        });
     }
 }
 
@@ -1525,26 +1525,25 @@ std::pair<py::array_t<int64_t>, py::array_t<double>> argmax_assign(
 
     {
         py::gil_scoped_release release;
-#ifdef _OPENMP
-#pragma omp parallel for schedule(static) num_threads(nt)
-#endif
-        for (int64_t i = 0; i < n; ++i) {
-            const int64_t cb = i * k_cand;
-            double bp = p0[i];
-            int64_t bc = 0;
-            for (int64_t s = 0; s < k_cand; ++s) {
-                const int32_t c = cand[cb + s];
-                if (c > 0) {
-                    const double p = pfg[cb + s];
-                    if (p > bp || (p == bp && static_cast<int64_t>(c) < bc)) {
-                        bp = p;
-                        bc = static_cast<int64_t>(c);
+        slices(nt, 0, n, [&](int64_t row_begin, int64_t row_end) {
+            for (int64_t i = row_begin; i < row_end; ++i) {
+                const int64_t cb = i * k_cand;
+                double bp = p0[i];
+                int64_t bc = 0;
+                for (int64_t s = 0; s < k_cand; ++s) {
+                    const int32_t c = cand[cb + s];
+                    if (c > 0) {
+                        const double p = pfg[cb + s];
+                        if (p > bp || (p == bp && static_cast<int64_t>(c) < bc)) {
+                            bp = p;
+                            bc = static_cast<int64_t>(c);
+                        }
                     }
                 }
+                cid[i] = bc;
+                post[i] = bp;
             }
-            cid[i] = bc;
-            post[i] = bp;
-        }
+        });
     }
     return {cid_arr, post_arr};
 }
@@ -1610,17 +1609,11 @@ build_convex_hulls_2d(
     double* hrad = hrad_arr.mutable_data();
     bool* hval = hval_arr.mutable_data();
 
-    const int nt = std::max(1, n_threads);
-    #ifdef _OPENMP
-    #pragma omp parallel num_threads(nt) if(n_pr >= 128)
-    #endif
-    {
+    [[maybe_unused]] const int nt = std::max(1, n_threads);
+    slices(n_pr >= 128 ? nt : 1, 0, n_pr, [&](int64_t row_begin, int64_t row_end) {
         std::vector<std::pair<double, double>> pts;
         std::vector<std::pair<double, double>> lo, hi;
-        #ifdef _OPENMP
-        #pragma omp for schedule(dynamic, 32)
-        #endif
-        for (int64_t c = 0; c < n_pr; ++c) {
+        for (int64_t c = row_begin; c < row_end; ++c) {
             const int64_t s = ip[c], e = ip[c + 1];
             const int64_t m = e - s;
             if (m <= 0) {
@@ -1697,7 +1690,7 @@ build_convex_hulls_2d(
             hval[c] = (lo.size() >= 2 && rmax2 > 0.0);
             hulls[static_cast<size_t>(c)].swap(lo);
         }
-    }
+    });
 
     HullI64Mut hip_arr(n_pr + 1);
     int64_t* hip = hip_arr.mutable_data();
@@ -1752,49 +1745,48 @@ HullBoolMut validate_convex_hulls_2d(
     bool* out = out_arr.mutable_data();
     for (int64_t c = 0; c < n_pr; ++c) out[c] = hval_in[c];
 
-    const int nt = std::max(1, n_threads);
-    #ifdef _OPENMP
-    #pragma omp parallel for schedule(dynamic, 32) num_threads(nt) if(n_pr >= 128)
-    #endif
-    for (int64_t c = 0; c < n_pr; ++c) {
-        if (!out[c]) continue;
-        const int64_t hs = hip[c], he = hip[c + 1], hn = he - hs;
-        if (hn < 2) { out[c] = false; continue; }
-        double xmin = hx[hs], xmax = hx[hs], ymin = hy[hs], ymax = hy[hs];
-        for (int64_t k = hs + 1; k < he; ++k) {
-            if (hx[k] < xmin) xmin = hx[k];
-            if (hx[k] > xmax) xmax = hx[k];
-            if (hy[k] < ymin) ymin = hy[k];
-            if (hy[k] > ymax) ymax = hy[k];
-        }
-        const double tol = 1e-12 * std::max(hrad[c] * hrad[c], 1e-18);
-        const int64_t ns = nbip[c], ne = nbip[c + 1];
-        bool ok = true;
-        for (int64_t ni = ns; ni < ne && ok; ++ni) {
-            const int32_t c2 = nbix[ni];
-            if (c2 == c) continue;
-            const int64_t as = nip[c2], ae = nip[c2 + 1];
-            for (int64_t j = as; j < ae; ++j) {
-                const double px = ax[j], py = ay[j];
-                if (px < xmin - 1e-9 || px > xmax + 1e-9 || py < ymin - 1e-9 || py > ymax + 1e-9) continue;
-                if (hn == 2) {
-                    if (pt_seg_dist2(px, py, hx[hs], hy[hs], hx[hs+1], hy[hs+1]) <= tol) {
-                        ok = false; break;
-                    }
-                } else {
-                    bool inside = true;
-                    for (int64_t k = 0; k < hn; ++k) {
-                        const int64_t k2 = (k + 1 == hn) ? 0 : (k + 1);
-                        if (cross2d(hx[hs+k], hy[hs+k], hx[hs+k2], hy[hs+k2], px, py) < -tol) {
-                            inside = false; break;
+    [[maybe_unused]] const int nt = std::max(1, n_threads);
+    slices(n_pr >= 128 ? nt : 1, 0, n_pr, [&](int64_t row_begin, int64_t row_end) {
+        for (int64_t c = row_begin; c < row_end; ++c) {
+            if (!out[c]) continue;
+            const int64_t hs = hip[c], he = hip[c + 1], hn = he - hs;
+            if (hn < 2) { out[c] = false; continue; }
+            double xmin = hx[hs], xmax = hx[hs], ymin = hy[hs], ymax = hy[hs];
+            for (int64_t k = hs + 1; k < he; ++k) {
+                if (hx[k] < xmin) xmin = hx[k];
+                if (hx[k] > xmax) xmax = hx[k];
+                if (hy[k] < ymin) ymin = hy[k];
+                if (hy[k] > ymax) ymax = hy[k];
+            }
+            const double tol = 1e-12 * std::max(hrad[c] * hrad[c], 1e-18);
+            const int64_t ns = nbip[c], ne = nbip[c + 1];
+            bool ok = true;
+            for (int64_t ni = ns; ni < ne && ok; ++ni) {
+                const int32_t c2 = nbix[ni];
+                if (c2 == c) continue;
+                const int64_t as = nip[c2], ae = nip[c2 + 1];
+                for (int64_t j = as; j < ae; ++j) {
+                    const double px = ax[j], py = ay[j];
+                    if (px < xmin - 1e-9 || px > xmax + 1e-9 || py < ymin - 1e-9 || py > ymax + 1e-9) continue;
+                    if (hn == 2) {
+                        if (pt_seg_dist2(px, py, hx[hs], hy[hs], hx[hs+1], hy[hs+1]) <= tol) {
+                            ok = false; break;
                         }
+                    } else {
+                        bool inside = true;
+                        for (int64_t k = 0; k < hn; ++k) {
+                            const int64_t k2 = (k + 1 == hn) ? 0 : (k + 1);
+                            if (cross2d(hx[hs+k], hy[hs+k], hx[hs+k2], hy[hs+k2], px, py) < -tol) {
+                                inside = false; break;
+                            }
+                        }
+                        if (inside) { ok = false; break; }
                     }
-                    if (inside) { ok = false; break; }
                 }
             }
+            out[c] = ok;
         }
-        out[c] = ok;
-    }
+    });
     (void)nt;
     return out_arr;
 }
@@ -1825,54 +1817,46 @@ void compute_hull_d_surf(
     const double* hy = hull_y_arr.data();
     const bool* hval = hull_valid_arr.data();
 
-    const int nt = std::max(1, n_threads);
-    #ifdef _OPENMP
-    #pragma omp parallel for schedule(static) num_threads(nt) if(n >= 4096)
-    #endif
-    for (int64_t i = 0; i < n; ++i) {
-        const double px = pts[i * 2 + 0];
-        const double py = pts[i * 2 + 1];
-        const int64_t base = i * k_cand;
-        for (int64_t s = 0; s < k_cand; ++s) {
-            if (!hs[base + s]) continue;
-            const int32_t c = cand[base + s];
-            if (c <= 0 || c > n_pr) continue;
-            const int32_t ci = c - 1;
-            if (!hval[ci]) continue;
-            const int64_t st = hip[ci], en = hip[ci + 1], hn = en - st;
-            if (hn < 2) continue;
-            double d_xy = 0.0;
-            bool inside = (hn >= 3);
-            double min_d2 = std::numeric_limits<double>::infinity();
-            for (int64_t k = 0; k < hn; ++k) {
-                const int64_t k2 = (k + 1 == hn) ? 0 : (k + 1);
-                const double x1 = hx[st + k], y1 = hy[st + k];
-                const double x2 = hx[st + k2], y2 = hy[st + k2];
-                if (inside && cross2d(x1, y1, x2, y2, px, py) < 0.0) {
-                    inside = false;
+    [[maybe_unused]] const int nt = std::max(1, n_threads);
+    slices(n >= 4096 ? nt : 1, 0, n, [&](int64_t row_begin, int64_t row_end) {
+        for (int64_t i = row_begin; i < row_end; ++i) {
+            const double px = pts[i * 2 + 0];
+            const double py = pts[i * 2 + 1];
+            const int64_t base = i * k_cand;
+            for (int64_t s = 0; s < k_cand; ++s) {
+                if (!hs[base + s]) continue;
+                const int32_t c = cand[base + s];
+                if (c <= 0 || c > n_pr) continue;
+                const int32_t ci = c - 1;
+                if (!hval[ci]) continue;
+                const int64_t st = hip[ci], en = hip[ci + 1], hn = en - st;
+                if (hn < 2) continue;
+                double d_xy = 0.0;
+                bool inside = (hn >= 3);
+                double min_d2 = std::numeric_limits<double>::infinity();
+                for (int64_t k = 0; k < hn; ++k) {
+                    const int64_t k2 = (k + 1 == hn) ? 0 : (k + 1);
+                    const double x1 = hx[st + k], y1 = hy[st + k];
+                    const double x2 = hx[st + k2], y2 = hy[st + k2];
+                    if (inside && cross2d(x1, y1, x2, y2, px, py) < 0.0) {
+                        inside = false;
+                    }
+                    const double e2 = pt_seg_dist2(px, py, x1, y1, x2, y2);
+                    if (e2 < min_d2) min_d2 = e2;
                 }
-                const double e2 = pt_seg_dist2(px, py, x1, y1, x2, y2);
-                if (e2 < min_d2) min_d2 = e2;
-            }
-            d_xy = inside ? 0.0 : std::sqrt(std::max(min_d2, 0.0));
-            if (has_z && dz != nullptr) {
-                const double dzi = dz[base + s];
-                ds[base + s] = (dzi > 0.0) ? std::hypot(d_xy, dzi) : d_xy;
-            } else {
-                ds[base + s] = d_xy;
+                d_xy = inside ? 0.0 : std::sqrt(std::max(min_d2, 0.0));
+                if (has_z && dz != nullptr) {
+                    const double dzi = dz[base + s];
+                    ds[base + s] = (dzi > 0.0) ? std::hypot(d_xy, dzi) : d_xy;
+                } else {
+                    ds[base + s] = d_xy;
+                }
             }
         }
-    }
+    });
     (void)nt;
 }
 
-bool has_openmp() {
-#ifdef _OPENMP
-    return true;
-#else
-    return false;
-#endif
-}
 
 
 // Deterministic 6x6 symmetric positive-definite Cholesky solve (A * x = b).
@@ -1992,255 +1976,254 @@ local_null_statistics(
 
     {
         py::gil_scoped_release release;
-#ifdef _OPENMP
-#pragma omp parallel for schedule(static) num_threads(nt)
-#endif
-        for (int64_t b = 0; b < M; ++b) {
-            const int64_t mi = midx[b];
-            const double xm = xp[mi];
-            const double ym = yp[mi];
-            const int64_t base = b * kp1;
+        slices(nt, 0, M, [&](int64_t row_begin, int64_t row_end) {
+            for (int64_t b = row_begin; b < row_end; ++b) {
+                const int64_t mi = midx[b];
+                const double xm = xp[mi];
+                const double ym = yp[mi];
+                const int64_t base = b * kp1;
 
-            if (k2 < 12) {
-                zsp[b] = 0.0; zgn[b] = 0.0; lmeso[b] = kEps; ymed[b] = Ymp[mi];
-                continue;
-            }
-
-            const size_t uk2 = static_cast<size_t>(k2);
-            std::vector<double> dx(uk2), dy(uk2), rdx(uk2), rdy(uk2);
-            std::vector<double> ys_v(uk2), ym_v(uk2), yb_v(uk2), dtmp(uk2);
-            double w_sum = 0.0;
-            for (int64_t t = 0; t < k2; ++t) {
-                const size_t st = static_cast<size_t>(t);
-                const int64_t j = nnm[base + 1 + t];
-                const double dxi = xp[j] - xm;
-                const double dyi = yp[j] - ym;
-                rdx[st] = dxi;
-                rdy[st] = dyi;
-                dx[st] = dxi;
-                dy[st] = dyi;
-                ys_v[st] = Ysp[j];
-                ym_v[st] = Ymp[j];
-                yb_v[st] = Ybp[j];
-                dtmp[st] = dm[base + 1 + t];
-                w_sum += wp[j];
-            }
-            const double rk2 = std::max(dtmp.back(), 1e-6);
-            lmeso[b] = std::max(w_sum / (kPi * rk2 * rk2), kEps);
-
-            std::vector<double> ym_tmp = ym_v;
-            std::nth_element(ym_tmp.begin(), ym_tmp.begin() + k2 / 2, ym_tmp.end());
-            ymed[b] = ym_tmp[uk2 / 2];
-
-            std::nth_element(dtmp.begin(), dtmp.begin() + k2 / 2, dtmp.end());
-            const double rs = std::max(dtmp[uk2 / 2], 1e-12);
-            const double inv_rs = 1.0 / rs;
-
-            double mx = 0.0, my = 0.0;
-            for (size_t t = 0; t < uk2; ++t) {
-                dx[t] *= inv_rs;
-                dy[t] *= inv_rs;
-                mx += dx[t];
-                my += dy[t];
-            }
-            const double inv_k2 = 1.0 / static_cast<double>(k2);
-            mx *= inv_k2;
-            my *= inv_k2;
-            const double asym2 = mx * mx + my * my;
-            const double iso_w = std::clamp(1.0 - asym2, 0.0, 1.0);
-
-            double f_micro = 1.0;
-            double z_sp_val = 0.0;
-            if (can_ratio && iso_w > 0.0) {
-                double A[6][6];
-                double bs[6] = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
-                double bb[6] = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
-                for (int r = 0; r < 6; ++r) {
-                    for (int c = 0; c < 6; ++c) A[r][c] = (r == c) ? 1e-10 : 0.0;
+                if (k2 < 12) {
+                    zsp[b] = 0.0; zgn[b] = 0.0; lmeso[b] = kEps; ymed[b] = Ymp[mi];
+                    continue;
                 }
+
+                const size_t uk2 = static_cast<size_t>(k2);
+                std::vector<double> dx(uk2), dy(uk2), rdx(uk2), rdy(uk2);
+                std::vector<double> ys_v(uk2), ym_v(uk2), yb_v(uk2), dtmp(uk2);
+                double w_sum = 0.0;
+                for (int64_t t = 0; t < k2; ++t) {
+                    const size_t st = static_cast<size_t>(t);
+                    const int64_t j = nnm[base + 1 + t];
+                    const double dxi = xp[j] - xm;
+                    const double dyi = yp[j] - ym;
+                    rdx[st] = dxi;
+                    rdy[st] = dyi;
+                    dx[st] = dxi;
+                    dy[st] = dyi;
+                    ys_v[st] = Ysp[j];
+                    ym_v[st] = Ymp[j];
+                    yb_v[st] = Ybp[j];
+                    dtmp[st] = dm[base + 1 + t];
+                    w_sum += wp[j];
+                }
+                const double rk2 = std::max(dtmp.back(), 1e-6);
+                lmeso[b] = std::max(w_sum / (kPi * rk2 * rk2), kEps);
+
+                std::vector<double> ym_tmp = ym_v;
+                std::nth_element(ym_tmp.begin(), ym_tmp.begin() + k2 / 2, ym_tmp.end());
+                ymed[b] = ym_tmp[uk2 / 2];
+
+                std::nth_element(dtmp.begin(), dtmp.begin() + k2 / 2, dtmp.end());
+                const double rs = std::max(dtmp[uk2 / 2], 1e-12);
+                const double inv_rs = 1.0 / rs;
+
+                double mx = 0.0, my = 0.0;
                 for (size_t t = 0; t < uk2; ++t) {
-                    const double uxv = dx[t] - mx;
-                    const double uyv = dy[t] - my;
-                    const double phi[6] = {1.0, uxv, uyv, uxv * uxv, kSqrt2 * uxv * uyv, uyv * uyv};
-                    const double vs = ys_v[t];
-                    const double vb = yb_v[t];
+                    dx[t] *= inv_rs;
+                    dy[t] *= inv_rs;
+                    mx += dx[t];
+                    my += dy[t];
+                }
+                const double inv_k2 = 1.0 / static_cast<double>(k2);
+                mx *= inv_k2;
+                my *= inv_k2;
+                const double asym2 = mx * mx + my * my;
+                const double iso_w = std::clamp(1.0 - asym2, 0.0, 1.0);
+
+                double f_micro = 1.0;
+                double z_sp_val = 0.0;
+                if (can_ratio && iso_w > 0.0) {
+                    double A[6][6];
+                    double bs[6] = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
+                    double bb[6] = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
                     for (int r = 0; r < 6; ++r) {
-                        const double pr = phi[r];
-                        bs[r] += pr * vs;
-                        bb[r] += pr * vb;
-                        for (int c = r; c < 6; ++c) A[r][c] += pr * phi[c];
+                        for (int c = 0; c < 6; ++c) A[r][c] = (r == c) ? 1e-10 : 0.0;
                     }
-                }
-                for (int r = 0; r < 6; ++r) {
-                    for (int c = 0; c < r; ++c) A[r][c] = A[c][r];
-                }
-                double coef_s[6], coef_b[6];
-                if (solve_spd_6x6(A, bs, coef_s) && solve_spd_6x6(A, bb, coef_b)) {
-                    double ss = 0.0, sb = 0.0;
                     for (size_t t = 0; t < uk2; ++t) {
                         const double uxv = dx[t] - mx;
                         const double uyv = dy[t] - my;
                         const double phi[6] = {1.0, uxv, uyv, uxv * uxv, kSqrt2 * uxv * uyv, uyv * uyv};
-                        double ps = 0.0, pb = 0.0;
+                        const double vs = ys_v[t];
+                        const double vb = yb_v[t];
                         for (int r = 0; r < 6; ++r) {
-                            ps += coef_s[r] * phi[r];
-                            pb += coef_b[r] * phi[r];
+                            const double pr = phi[r];
+                            bs[r] += pr * vs;
+                            bb[r] += pr * vb;
+                            for (int c = r; c < 6; ++c) A[r][c] += pr * phi[c];
                         }
-                        const double rs_t = ys_v[t] - ps;
-                        const double rb_t = yb_v[t] - pb;
-                        ss += rs_t * rs_t;
-                        sb += rb_t * rb_t;
                     }
-                    const double fs = (ss * inv_k2) / std::max(psi_s, kEps);
-                    const double fb = (sb * inv_k2) / std::max(psi_b, kEps);
-                    if (fs > 1e-12 && fb > 1e-12) {
-                        // Linear extrapolation of F(k) = F_micro + c*k to k -> 0 isolates sub-cell
-                        // compound-Poisson overdispersion without penalizing true cellular F_big > F_small.
-                        f_micro = (static_cast<double>(k_big) * fs - static_cast<double>(k_small) * fb)
-                                / static_cast<double>(k_big - k_small);
-                        z_sp_val = ((std::log(fb / std::max(fs, df_s)) - mu_0) / std::max(se_0, kEps)) * iso_w;
+                    for (int r = 0; r < 6; ++r) {
+                        for (int c = 0; c < r; ++c) A[r][c] = A[c][r];
                     }
-                }
-            }
-            zsp[b] = z_sp_val;
-
-            if (!do_gene || k2 < 64) {
-                zgn[b] = 0.0;
-                continue;
-            }
-
-            // Local sub-cell exclusion radius (local median r_{k_d}) for pair-excluded MMD^2.
-            const double r_loc = std::exp(0.5 * ymed[b]);
-            const double r_excl = r_loc;
-            const double re2 = r_excl * r_excl;
-
-            const size_t ukc = static_cast<size_t>(k_core);
-            std::vector<int32_t> gc_raw(ukc);
-            std::vector<double> xc(ukc), yc(ukc);
-            for (size_t t = 0; t < ukc; ++t) {
-                gc_raw[t] = gp[nnm[base + 1 + static_cast<int64_t>(t)]];
-                xc[t] = rdx[t];
-                yc[t] = rdy[t];
-            }
-            double s_cc = 0.0;
-            int64_t n_cc = 0;
-            for (size_t a = 0; a < ukc; ++a) {
-                const double xa = xc[a], ya = yc[a];
-                const int32_t ga = gc_raw[a];
-                const double wga = wgp[ga];
-                for (size_t c = a + 1; c < ukc; ++c) {
-                    const double ddx = xa - xc[c];
-                    const double ddy = ya - yc[c];
-                    if (ddx * ddx + ddy * ddy >= re2) {
-                        ++n_cc;
-                        if (gc_raw[c] == ga) s_cc += wga;
-                    }
-                }
-            }
-            if (n_cc < 10) {
-                zgn[b] = 0.0;
-                continue;
-            }
-            const double h_cc = s_cc / static_cast<double>(n_cc);
-            std::vector<int32_t> g_core_sorted = gc_raw;
-            std::sort(g_core_sorted.begin(), g_core_sorted.end());
-
-            std::vector<int32_t> g_quad[4];
-            std::vector<double> x_quad[4], y_quad[4];
-            for (int64_t t = k_core; t < k2; ++t) {
-                const size_t st = static_cast<size_t>(t);
-                const double px = rdx[st] * ux + rdy[st] * uy;
-                const double pyv = -rdx[st] * uy + rdy[st] * ux;
-                const int q = (px >= 0.0 ? 0 : 1) + (pyv >= 0.0 ? 0 : 2);
-                g_quad[q].push_back(gp[nnm[base + 1 + t]]);
-                x_quad[q].push_back(rdx[st]);
-                y_quad[q].push_back(rdy[st]);
-            }
-
-            // Kish-style micro-cluster overdispersion factor from F(0) (1.0 under Poisson/confluent tissue).
-            const double f_disp = std::sqrt(std::max(f_micro, 1.0));
-            double z_qs[4] = {0.0, 0.0, 0.0, 0.0};
-            for (int q = 0; q < 4; ++q) {
-                const size_t nq = g_quad[q].size();
-                if (nq < 15) { z_qs[q] = 0.0; continue; }
-                const int32_t* gqp = g_quad[q].data();
-                const double* xqp = x_quad[q].data();
-                const double* yqp = y_quad[q].data();
-
-                double s_qq = 0.0;
-                int64_t n_qq = 0;
-                for (size_t a = 0; a < nq; ++a) {
-                    const double xa = xqp[a], ya = yqp[a];
-                    const int32_t ga = gqp[a];
-                    const double wga = wgp[ga];
-                    for (size_t c = a + 1; c < nq; ++c) {
-                        const double ddx = xa - xqp[c];
-                        const double ddy = ya - yqp[c];
-                        if (ddx * ddx + ddy * ddy >= re2) {
-                            ++n_qq;
-                            if (gqp[c] == ga) s_qq += wga;
+                    double coef_s[6], coef_b[6];
+                    if (solve_spd_6x6(A, bs, coef_s) && solve_spd_6x6(A, bb, coef_b)) {
+                        double ss = 0.0, sb = 0.0;
+                        for (size_t t = 0; t < uk2; ++t) {
+                            const double uxv = dx[t] - mx;
+                            const double uyv = dy[t] - my;
+                            const double phi[6] = {1.0, uxv, uyv, uxv * uxv, kSqrt2 * uxv * uyv, uyv * uyv};
+                            double ps = 0.0, pb = 0.0;
+                            for (int r = 0; r < 6; ++r) {
+                                ps += coef_s[r] * phi[r];
+                                pb += coef_b[r] * phi[r];
+                            }
+                            const double rs_t = ys_v[t] - ps;
+                            const double rb_t = yb_v[t] - pb;
+                            ss += rs_t * rs_t;
+                            sb += rb_t * rb_t;
+                        }
+                        const double fs = (ss * inv_k2) / std::max(psi_s, kEps);
+                        const double fb = (sb * inv_k2) / std::max(psi_b, kEps);
+                        if (fs > 1e-12 && fb > 1e-12) {
+                            // Linear extrapolation of F(k) = F_micro + c*k to k -> 0 isolates sub-cell
+                            // compound-Poisson overdispersion without penalizing true cellular F_big > F_small.
+                            f_micro = (static_cast<double>(k_big) * fs - static_cast<double>(k_small) * fb)
+                                    / static_cast<double>(k_big - k_small);
+                            z_sp_val = ((std::log(fb / std::max(fs, df_s)) - mu_0) / std::max(se_0, kEps)) * iso_w;
                         }
                     }
                 }
-                if (n_qq < 10) { z_qs[q] = 0.0; continue; }
+                zsp[b] = z_sp_val;
 
-                double s_cq = 0.0;
-                int64_t n_cq = 0;
+                if (!do_gene || k2 < 64) {
+                    zgn[b] = 0.0;
+                    continue;
+                }
+
+                // Local sub-cell exclusion radius (local median r_{k_d}) for pair-excluded MMD^2.
+                const double r_loc = std::exp(0.5 * ymed[b]);
+                const double r_excl = r_loc;
+                const double re2 = r_excl * r_excl;
+
+                const size_t ukc = static_cast<size_t>(k_core);
+                std::vector<int32_t> gc_raw(ukc);
+                std::vector<double> xc(ukc), yc(ukc);
+                for (size_t t = 0; t < ukc; ++t) {
+                    gc_raw[t] = gp[nnm[base + 1 + static_cast<int64_t>(t)]];
+                    xc[t] = rdx[t];
+                    yc[t] = rdy[t];
+                }
+                double s_cc = 0.0;
+                int64_t n_cc = 0;
                 for (size_t a = 0; a < ukc; ++a) {
                     const double xa = xc[a], ya = yc[a];
                     const int32_t ga = gc_raw[a];
                     const double wga = wgp[ga];
-                    for (size_t c = 0; c < nq; ++c) {
-                        const double ddx = xa - xqp[c];
-                        const double ddy = ya - yqp[c];
+                    for (size_t c = a + 1; c < ukc; ++c) {
+                        const double ddx = xa - xc[c];
+                        const double ddy = ya - yc[c];
                         if (ddx * ddx + ddy * ddy >= re2) {
-                            ++n_cq;
-                            if (gqp[c] == ga) s_cq += wga;
+                            ++n_cc;
+                            if (gc_raw[c] == ga) s_cc += wga;
                         }
                     }
                 }
-                if (n_cq < 10) { z_qs[q] = 0.0; continue; }
-
-                const double h_qq = s_qq / static_cast<double>(n_qq);
-                const double h_cq = s_cq / static_cast<double>(n_cq);
-
-                std::vector<int32_t> gq_sorted = g_quad[q];
-                std::sort(gq_sorted.begin(), gq_sorted.end());
-                double s_p2w = 0.0, s_p2w2 = 0.0;
-                size_t ic = 0, iq = 0;
-                const double inv_tot = 1.0 / static_cast<double>(ukc + nq);
-                while (ic < ukc || iq < nq) {
-                    int32_t gv;
-                    if (iq == nq || (ic < ukc && g_core_sorted[ic] < gq_sorted[iq])) {
-                        gv = g_core_sorted[ic];
-                    } else if (ic == ukc || gq_sorted[iq] < g_core_sorted[ic]) {
-                        gv = gq_sorted[iq];
-                    } else {
-                        gv = g_core_sorted[ic];
-                    }
-                    double cnt = 0.0;
-                    while (ic < ukc && g_core_sorted[ic] == gv) { ++ic; cnt += 1.0; }
-                    while (iq < nq && gq_sorted[iq] == gv) { ++iq; cnt += 1.0; }
-                    const double wv = wgp[gv];
-                    const double pp = cnt * inv_tot;
-                    s_p2w += pp * pp * wv;
-                    s_p2w2 += pp * pp * wv * wv;
+                if (n_cc < 10) {
+                    zgn[b] = 0.0;
+                    continue;
                 }
-                const double stat = h_cc + h_qq - 2.0 * h_cq;
-                const double var_pool = std::max(std::max(s_p2w2 - s_p2w * s_p2w, 0.5 * var_g_glob), 1e-8);
-                const double full_cc = 0.5 * static_cast<double>(ukc) * static_cast<double>(ukc - 1);
-                const double full_qq = 0.5 * static_cast<double>(nq) * static_cast<double>(nq - 1);
-                const double r_cc = std::sqrt(full_cc / static_cast<double>(n_cc));
-                const double r_qq = std::sqrt(full_qq / static_cast<double>(n_qq));
-                const double fac = r_cc / static_cast<double>(ukc) + r_qq / static_cast<double>(nq);
-                const double se_q = std::sqrt(2.0 * var_pool) * fac * f_disp;
-                z_qs[q] = stat / std::max(se_q, 1e-8);
+                const double h_cc = s_cc / static_cast<double>(n_cc);
+                std::vector<int32_t> g_core_sorted = gc_raw;
+                std::sort(g_core_sorted.begin(), g_core_sorted.end());
+
+                std::vector<int32_t> g_quad[4];
+                std::vector<double> x_quad[4], y_quad[4];
+                for (int64_t t = k_core; t < k2; ++t) {
+                    const size_t st = static_cast<size_t>(t);
+                    const double px = rdx[st] * ux + rdy[st] * uy;
+                    const double pyv = -rdx[st] * uy + rdy[st] * ux;
+                    const int q = (px >= 0.0 ? 0 : 1) + (pyv >= 0.0 ? 0 : 2);
+                    g_quad[q].push_back(gp[nnm[base + 1 + t]]);
+                    x_quad[q].push_back(rdx[st]);
+                    y_quad[q].push_back(rdy[st]);
+                }
+
+                // Kish-style micro-cluster overdispersion factor from F(0) (1.0 under Poisson/confluent tissue).
+                const double f_disp = std::sqrt(std::max(f_micro, 1.0));
+                double z_qs[4] = {0.0, 0.0, 0.0, 0.0};
+                for (int q = 0; q < 4; ++q) {
+                    const size_t nq = g_quad[q].size();
+                    if (nq < 15) { z_qs[q] = 0.0; continue; }
+                    const int32_t* gqp = g_quad[q].data();
+                    const double* xqp = x_quad[q].data();
+                    const double* yqp = y_quad[q].data();
+
+                    double s_qq = 0.0;
+                    int64_t n_qq = 0;
+                    for (size_t a = 0; a < nq; ++a) {
+                        const double xa = xqp[a], ya = yqp[a];
+                        const int32_t ga = gqp[a];
+                        const double wga = wgp[ga];
+                        for (size_t c = a + 1; c < nq; ++c) {
+                            const double ddx = xa - xqp[c];
+                            const double ddy = ya - yqp[c];
+                            if (ddx * ddx + ddy * ddy >= re2) {
+                                ++n_qq;
+                                if (gqp[c] == ga) s_qq += wga;
+                            }
+                        }
+                    }
+                    if (n_qq < 10) { z_qs[q] = 0.0; continue; }
+
+                    double s_cq = 0.0;
+                    int64_t n_cq = 0;
+                    for (size_t a = 0; a < ukc; ++a) {
+                        const double xa = xc[a], ya = yc[a];
+                        const int32_t ga = gc_raw[a];
+                        const double wga = wgp[ga];
+                        for (size_t c = 0; c < nq; ++c) {
+                            const double ddx = xa - xqp[c];
+                            const double ddy = ya - yqp[c];
+                            if (ddx * ddx + ddy * ddy >= re2) {
+                                ++n_cq;
+                                if (gqp[c] == ga) s_cq += wga;
+                            }
+                        }
+                    }
+                    if (n_cq < 10) { z_qs[q] = 0.0; continue; }
+
+                    const double h_qq = s_qq / static_cast<double>(n_qq);
+                    const double h_cq = s_cq / static_cast<double>(n_cq);
+
+                    std::vector<int32_t> gq_sorted = g_quad[q];
+                    std::sort(gq_sorted.begin(), gq_sorted.end());
+                    double s_p2w = 0.0, s_p2w2 = 0.0;
+                    size_t ic = 0, iq = 0;
+                    const double inv_tot = 1.0 / static_cast<double>(ukc + nq);
+                    while (ic < ukc || iq < nq) {
+                        int32_t gv;
+                        if (iq == nq || (ic < ukc && g_core_sorted[ic] < gq_sorted[iq])) {
+                            gv = g_core_sorted[ic];
+                        } else if (ic == ukc || gq_sorted[iq] < g_core_sorted[ic]) {
+                            gv = gq_sorted[iq];
+                        } else {
+                            gv = g_core_sorted[ic];
+                        }
+                        double cnt = 0.0;
+                        while (ic < ukc && g_core_sorted[ic] == gv) { ++ic; cnt += 1.0; }
+                        while (iq < nq && gq_sorted[iq] == gv) { ++iq; cnt += 1.0; }
+                        const double wv = wgp[gv];
+                        const double pp = cnt * inv_tot;
+                        s_p2w += pp * pp * wv;
+                        s_p2w2 += pp * pp * wv * wv;
+                    }
+                    const double stat = h_cc + h_qq - 2.0 * h_cq;
+                    const double var_pool = std::max(std::max(s_p2w2 - s_p2w * s_p2w, 0.5 * var_g_glob), 1e-8);
+                    const double full_cc = 0.5 * static_cast<double>(ukc) * static_cast<double>(ukc - 1);
+                    const double full_qq = 0.5 * static_cast<double>(nq) * static_cast<double>(nq - 1);
+                    const double r_cc = std::sqrt(full_cc / static_cast<double>(n_cc));
+                    const double r_qq = std::sqrt(full_qq / static_cast<double>(n_qq));
+                    const double fac = r_cc / static_cast<double>(ukc) + r_qq / static_cast<double>(nq);
+                    const double se_q = std::sqrt(2.0 * var_pool) * fac * f_disp;
+                    z_qs[q] = stat / std::max(se_q, 1e-8);
+                }
+                std::sort(z_qs, z_qs + 4);
+                // Second-smallest quadrant: 0 on any 1D half-plane/gradient, positive on enclosed 2D cells
+                // even when touching one same-type neighbor cell.
+                zgn[b] = z_qs[1];
             }
-            std::sort(z_qs, z_qs + 4);
-            // Second-smallest quadrant: 0 on any 1D half-plane/gradient, positive on enclosed 2D cells
-            // even when touching one same-type neighbor cell.
-            zgn[b] = z_qs[1];
-        }
+        });
     }
     return {zsp_arr, zgn_arr, lmeso_arr, ymed_arr};
 }
@@ -2307,10 +2290,7 @@ static py::array_t<double> repool_type_aware_reach_cpp(
 
     {
         py::gil_scoped_release nogil;
-#ifdef _OPENMP
-#pragma omp parallel num_threads(nt)
-#endif
-        {
+        slices(nt, 0, n_pr, [&](int64_t row_begin, int64_t row_end) {
             std::vector<double> w_ty(static_cast<size_t>(k_lim));
             std::vector<WMedPair> bufA;
             std::vector<WMedPair> bufB;
@@ -2367,10 +2347,7 @@ static py::array_t<double> repool_type_aware_reach_cpp(
                 outA = cA; outB = cB; outNB = cnB;
             };
 
-#ifdef _OPENMP
-#pragma omp for schedule(static)
-#endif
-            for (int64_t i = 0; i < n_pr; ++i) {
+            for (int64_t i = row_begin; i < row_end; ++i) {
                 const int64_t* row = cnn + i * k_lim;
                 const double* qi = Qn + i * K;
                 for (int64_t j = 0; j < k_lim; ++j) {
@@ -2393,23 +2370,207 @@ static py::array_t<double> repool_type_aware_reach_cpp(
                 const double Bl = bpos[i] ? std::exp(cB) : 0.0;
                 out[i] = std::sqrt(Rl * Rl + Bl) - Rl;
             }
-        }
+        });
     }
     return out_arr;
+}
+
+// Whole-slide metadata is computed in the caller's original order. Read
+// strided columns in place, including reversed or unaligned views.
+template<class T>
+struct Column {
+    using Array=py::array_t<T,py::array::forcecast>;
+    const char* data;
+    py::ssize_t stride;
+    explicit Column(const Array& a,py::ssize_t n) {
+        if (a.ndim()!=1 || a.size()!=n) throw std::invalid_argument("inconsistent columns");
+        data=reinterpret_cast<const char*>(a.data());stride=a.strides(0);
+    }
+    T operator[](py::ssize_t i) const {
+        T v;std::memcpy(&v,data+i*stride,sizeof(T));return v;
+    }
+};
+using ColumnF64=Column<double>::Array;
+using ColumnI64=Column<int64_t>::Array;
+
+py::array_t<double> ordered_centroids(const ColumnF64& x_arr,const ColumnF64& y_arr,const ColumnI64& id_arr) {
+    const auto n=x_arr.size();
+    Column<double> x(x_arr,n),y(y_arr,n);
+    Column<int64_t> id(id_arr,n);
+    struct Entry {int64_t id,count; double x,y;};
+    std::vector<Entry> cells;
+    {
+        py::gil_scoped_release release;
+        std::unordered_map<int64_t,size_t> ranks;
+        for (py::ssize_t j=0;j<n;++j) {
+            const auto c=id[j]; if(c<=0) continue;
+            const auto q=ranks.try_emplace(c,cells.size());
+            if(q.second) cells.push_back({c,0,0.,0.});
+            auto& a=cells[q.first->second];
+            ++a.count;a.x+=x[j];a.y+=y[j];
+        }
+        std::sort(cells.begin(),cells.end(),[](const Entry& a,const Entry& b){return a.id<b.id;});
+    }
+    py::array_t<double> out({py::ssize_t(cells.size()),py::ssize_t(2)});
+    auto* p=out.mutable_data();
+    for(const auto& a:cells) { *p++=a.x/a.count;*p++=a.y/a.count; }
+    return out;
+}
+
+py::tuple stable_tile_rows(const ColumnF64& x_arr,const ColumnF64& y_arr,double xmin,double ymin,
+                            double width,double height,int64_t nx,int64_t ny) {
+    const auto n=x_arr.size();
+    Column<double> x(x_arr,n),y(y_arr,n);
+    if (!(nx>=1 && ny>=1 && nx<=INT32_MAX/ny && n<INT32_MAX && width>0. && height>0.))
+        throw std::invalid_argument("tile grid exceeds native index width");
+    const int64_t count=nx*ny;
+    auto tile=[&](py::ssize_t i) {
+        const double tx=std::floor(((x[i]-xmin)/width)*nx);
+        const double ty=std::floor(((y[i]-ymin)/height)*ny);
+        if (!(tx>=0. && tx<=nx && ty>=0. && ty<=ny)) throw std::invalid_argument("invalid tile coordinate");
+        return std::min(nx-1,int64_t(tx))+nx*std::min(ny-1,int64_t(ty));
+    };
+    py::array_t<int32_t> order(n);
+    py::array_t<int64_t> offsets(count+1);
+    auto* o=order.mutable_data(); auto* off=offsets.mutable_data();
+    {
+        py::gil_scoped_release release;
+        std::fill(off,off+count+1,0);
+        for (py::ssize_t i=0;i<n;++i) ++off[tile(i)+1];
+        for(int64_t t=0;t<count;++t) off[t+1]+=off[t];
+        std::vector<int64_t> cursor(off,off+count);
+        for (py::ssize_t i=0;i<n;++i) o[cursor[tile(i)]++]=int32_t(i);
+    }
+    return py::make_tuple(order,offsets);
+}
+
+using MutIDs=py::array_t<int64_t,py::array::c_style>;
+int64_t compress_positive(MutIDs& input) {
+    if (input.ndim()!=1) throw std::invalid_argument("expected a vector");
+    auto* data=input.mutable_data();const auto n=input.size();
+    if (reinterpret_cast<uintptr_t>(data)%alignof(int64_t)) throw std::invalid_argument("unaligned ID output");
+    py::gil_scoped_release release;
+    std::unordered_map<int64_t,int64_t> ranks;
+    std::vector<int64_t> unique;
+    for(py::ssize_t j=0;j<n;++j) if(data[j]>0 && ranks.try_emplace(data[j],0).second) unique.push_back(data[j]);
+    std::sort(unique.begin(),unique.end());
+    int64_t c=0;for (const auto id:unique) ranks[id]=++c;
+    for(py::ssize_t j=0;j<n;++j) if(data[j]>0) data[j]=ranks.at(data[j]);
+    return c;
+}
+
+
+
+#include "retained.hpp"
+#include "round_graph.hpp"
+#include "rows.hpp"
+
+// Sparse site-mixture product & nested-shell Lepski median helpers.
+py::tuple planar_products(const ArrI32& knn,const ArrI32& ip_arr,const ArrI32& gi_arr,
+                         const ArrF64& v_arr,const ArrF64& row_mass,const ArrF64& gene_weight,int nt) {
+    if(knn.ndim()!=2||knn.shape(1)<2)throw std::invalid_argument("invalid incidence");
+    const int64_t n=knn.shape(0),kp=knn.shape(1);
+    const auto* ip=ip_arr.data();const auto* g=gi_arr.data();const auto* v=v_arr.data();
+    if(ip_arr.size()!=n+1||v_arr.size()!=gi_arr.size()||row_mass.size()!=n||ip[0]!=0||ip[n]!=gi_arr.size())
+        throw std::invalid_argument("incidence metadata");
+    const auto* nn=knn.data();const auto* mass=row_mass.data();const auto* wg=gene_weight.data();
+    const auto genes=gene_weight.size();
+    py::array_t<double> R(n),W(n);auto* r=R.mutable_data();auto* w=W.mutable_data();
+    {
+        py::gil_scoped_release release;
+        for(int64_t i=0;i<n;++i)if(ip[i]>=ip[i+1])throw std::invalid_argument("expected an occupied site");
+        slices(nt,0,n,[&](int64_t a,int64_t b){
+            std::vector<int32_t> neighbors(kp-1);
+            for(int64_t i=a;i<b;++i){
+                std::copy_n(nn+i*kp+1,kp-1,neighbors.begin());
+                std::sort(neighbors.begin(),neighbors.end());
+                if(neighbors.front()<0 || neighbors.back()>=n)throw std::invalid_argument("rank outside plane");
+                const int32_t gene=g[ip[i]];
+                if(gene<0||gene>=genes)throw std::invalid_argument("gene outside matrix");
+                const bool single=ip[i+1]==ip[i]+1;
+                double sum=0.,same=0.;
+                for(const int32_t j:neighbors){
+                    sum+=mass[j];
+                    if(single){
+                        const int32_t last=ip[j+1];
+                        for(int32_t t=ip[j];t<last;++t)if(g[t]==gene){same+=v[t];break;}
+                    }
+                }
+                r[i]=single?(v[ip[i]]*same)*wg[gene]:0.;w[i]=mass[i]*sum;
+            }
+        });
+    }
+    return py::make_tuple(R,W);
+}
+
+// Each prior has its own sequence of nested medians. Evaluate the exact
+// per-prior stopping condition before growing that prior's next prefix.
+py::tuple planar_medians(const ArrI64& near,const ArrI64& levels,const ArrF64& bound,
+                         const ArrF64& area,const ArrF64& cyt,const ArrF64& gap,const ArrBool& ok,int nt){
+    if(near.ndim()!=2||levels.ndim()!=1)throw std::invalid_argument("median rank");
+    const int64_t n=near.shape(0),k=near.shape(1),m=levels.size();
+    if(m<1||k<1||m>k||area.size()!=n||cyt.size()!=n||gap.size()!=n||ok.size()!=n||bound.size()!=m*m)
+        throw std::invalid_argument("median extent");
+    const auto* x=near.data();const auto* rank=levels.data();const auto* crit=bound.data();
+    const auto* a=area.data();const auto* b=cyt.data();const auto* g=gap.data();const auto* valid=ok.data();
+    if(rank[0]<1 || rank[m-1]>k)throw std::invalid_argument("invalid width");
+    for(int64_t t=1;t<m;++t)if(rank[t]<=rank[t-1])throw std::invalid_argument("non-nested shells");
+    py::array_t<double> ma(n),mb(n),mg(n);auto* A=ma.mutable_data();auto* B=mb.mutable_data();auto* G=mg.mutable_data();
+    {
+        py::gil_scoped_release release;
+        slices(nt,0,n,[&](int64_t start,int64_t stop){
+            std::vector<double> pool(k),prefixA(m),prefixB(m);
+            for(int64_t i=start;i<stop;++i){
+                auto sample=[&](const double* src,int64_t l,int64_t h,bool require_positive=false){
+                    int64_t t=0;
+                    for(int64_t q=l;q<h;++q){
+                        const int64_t r=x[i*k+q];if(r<0||r>=n)throw std::invalid_argument("invalid shell member");
+                        if(!require_positive||valid[r])pool[t++]=src[r];
+                    }
+                    if(!t)return src[i];
+                    auto mid=pool.begin()+t/2;
+                    std::nth_element(pool.begin(),mid,pool.begin()+t);
+                    if(t%2)return *mid;
+                    return 0.5*(*std::max_element(pool.begin(),mid)+*mid);
+                };
+                int64_t l=0,pos=0;
+                for(int64_t s=0;s<m;++s){
+                    const int64_t h=rank[s];
+                    if(s){
+                        const double u=sample(a,l,h),v=sample(b,l,h,true);bool pass=true;
+                        for(int64_t p=0;p<s;++p){
+                            if(!(std::abs(u-prefixA[p])<=crit[s*m+p] && std::abs(v-prefixB[p])<=crit[s*m+p])){pass=false;break;}
+                        }
+                        if(!pass)break;
+                    }
+                    prefixA[s]=sample(a,0,h);prefixB[s]=sample(b,0,h,true);pos=s;l=h;
+                }
+                A[i]=prefixA[pos];B[i]=prefixB[pos];G[i]=sample(g,0,l);
+            }
+        });
+    }
+    return py::make_tuple(ma,mb,mg);
 }
 
 }  // namespace
 
 PYBIND11_MODULE(_core, m) {
-    m.doc() = "SEPTUM deterministic C++20 segmentation kernels";
-    m.def("compute_density_and_smooth", &compute_density_and_smooth);
-    m.def("pearson_homophily_sums", &pearson_homophily_sums);
-    m.def("z_split_homophily_sums", &z_split_homophily_sums);
-    m.def("find_local_maxima_and_prior_cover", &find_local_maxima_and_prior_cover);
+    m.doc() = "SEPTUM deterministic C++20 segmentation and blind stain-registration kernels";
+    m.def("compute_density_and_smooth", &compute_density_and_smooth<ArrI32>);
+    m.def("compute_density_and_smooth", &compute_density_and_smooth<ArrI64>);
+    m.def("pearson_homophily_sums", &pearson_homophily_sums<ArrI32>);
+    m.def("pearson_homophily_sums", &pearson_homophily_sums<ArrI64>);
+    m.def("z_split_homophily_sums", &z_split_homophily_sums<ArrI32>);
+    m.def("z_split_homophily_sums", &z_split_homophily_sums<ArrI64>);
+    m.def("find_local_maxima_and_prior_cover", &find_local_maxima_and_prior_cover<ArrI32>);
+    m.def("find_local_maxima_and_prior_cover", &find_local_maxima_and_prior_cover<ArrI64>);
     m.def("build_initial_candidates", &build_initial_candidates);
-    m.def("seed_peak_owners", &seed_peak_owners);
-    m.def("refresh_candidates_from_knn", &refresh_candidates_from_knn);
-    m.def("compute_kde_support", &compute_kde_support);
+    m.def("seed_peak_owners", &seed_peak_owners<ArrI32>);
+    m.def("seed_peak_owners", &seed_peak_owners<ArrI64>);
+    m.def("refresh_candidates_from_knn", &refresh_candidates_from_knn<ArrI32>);
+    m.def("refresh_candidates_from_knn", &refresh_candidates_from_knn<ArrI64>);
+    m.def("compute_kde_support", &compute_kde_support<ArrI32>);
+    m.def("compute_kde_support", &compute_kde_support<ArrI64>);
     m.def("compute_log_affinities", &compute_log_affinities);
     m.def("solve_unbalanced_sinkhorn", &solve_unbalanced_sinkhorn);
     m.def("sinkhorn_col_mass", &sinkhorn_col_mass);
@@ -2425,5 +2586,26 @@ PYBIND11_MODULE(_core, m) {
     m.def("validate_convex_hulls_2d", &validate_convex_hulls_2d);
     m.def("compute_hull_d_surf", &compute_hull_d_surf);
     m.def("repool_type_aware_reach", &repool_type_aware_reach_cpp);
-    m.def("has_openmp", &has_openmp);
+    m.def("ordered_centroids", &ordered_centroids);
+    m.def("stable_tile_rows", &stable_tile_rows);
+    m.def("compress_positive", &compress_positive, py::arg("input").noconvert());
+    m.def("encoded", &record::genes);
+    m.def("prior_order", &record::priors);
+    m.def("restore", &record::restore);
+    m.def("canonical", &kept::rows);
+    m.def("planar_products", &planar_products);
+    m.def("planar_medians", &planar_medians);
+    py::class_<kept::Surface>(m, "Surface")
+        .def(py::init<ArrF64, ArrF64, ArrI64, ArrF64, ArrF64, ArrBool>())
+        .def("apply", &kept::Surface::apply);
+    py::class_<flow::Engine>(m, "RoundGraph")
+        .def(py::init<ArrF64, ArrI32, ArrF64, ArrF64, ArrI32, ArrI32, double, int64_t, int64_t, int64_t, int, bool>(),
+             py::arg("points"), py::arg("seq"), py::arg("distances"), py::arg("weights"),
+             py::arg("ids"), py::arg("codes"), py::arg("h"), py::arg("candidates"),
+             py::arg("n_cells"), py::arg("n_genes"), py::arg("nt"), py::arg("consume_distances") = false)
+        .def("adjacent", &flow::Engine::adjacent)
+        .def("refresh", &flow::Engine::refresh, py::arg("c"), py::arg("surface"), py::arg("mask"), py::arg("p"), py::arg("active"), py::arg("shell") = nullptr)
+        .def("histogram", &flow::Engine::histogram)
+        .def("logits", &flow::Engine::logits)
+        .def("balance", &flow::Engine::balance);
 }
