@@ -25,8 +25,10 @@ from scipy.sparse.csgraph import connected_components
 from scipy.spatial import ConvexHull, QhullError, cKDTree
 from scipy.special import ndtri
 
+from ._blas_guard import single_thread_blas
+
 try:
-    from . import _core as _cpp_mod
+    from . import _stain as _cpp_mod
 except Exception:
     _cpp_mod = None
 
@@ -60,7 +62,7 @@ _MAX_FIRST_SCAN = 16  # candidate tiles scanned per scale in descending `says` o
 def _require_core():
     if _cpp_mod is None:
         raise RuntimeError(
-            "SEPTUM C++20 extension (_core) is required for blind stain registration."
+            "SEPTUM C++20 extension (_stain) is required for blind stain registration."
         )
     return _cpp_mod
 
@@ -819,6 +821,18 @@ def locate_stain(
         (informative tissue fraction), ``radius`` (measured nuclear radius), and
         ``places`` (per-region displacement/turn/stretch diagnostics).
     """
+    with single_thread_blas():
+        return _locate_stain_impl(x, y, gene, nucleus, field=field, n_threads=n_threads)
+
+
+def _locate_stain_impl(
+    x,
+    y,
+    gene,
+    nucleus,
+    field=None,
+    n_threads: int = 4,
+) -> tuple[np.ndarray, dict[str, Any]]:
     _require_core()
     if isinstance(n_threads, bool) or not isinstance(n_threads, (int, np.integer)) or int(n_threads) < 1:
         raise ValueError("n_threads must be a positive integer")

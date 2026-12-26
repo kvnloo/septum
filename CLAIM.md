@@ -1,6 +1,6 @@
 # Claims, Contracts, and Trusted Base
 
-This document states the software and numerical contracts of SEPTUM v0.12.0, separated into step-level safety (`OnCourse`) and completion correctness (`Exits`), together with its trusted computing base and explicit non-claims.
+This document states the software and numerical contracts of SEPTUM v0.13.0 (portable `libomp`-free C++20 `std::thread` runtime via `team.hpp`, compact `int32` k-NN, native `RoundGraph`/`Surface`, and direct-`ctypes` single-thread BLAS guard; identical cell assignments to v0.12.0 across default builds, bit-identical posteriors under single-thread BLAS and within `<= 1e-11` vs. default multi-threaded BLAS in v0.12.0; zero new statistical constants: 29 open empirical cliffs / 33 with 4 derived multipliers), building on SEPTUM v0.12.0, separated into step-level safety (`OnCourse`) and completion correctness (`Exits`), together with its trusted computing base and explicit non-claims.
 
 ## OnCourse (Safety at Every Step)
 

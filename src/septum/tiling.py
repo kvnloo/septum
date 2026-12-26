@@ -29,7 +29,7 @@ from typing import Any
 import numpy as np
 from scipy.spatial import cKDTree
 
-from .solver import _EPS, _K_DENS, _segment_single
+from .solver import _EPS, _K_DENS, _KNN_CHUNK, _cpp_mod, _segment_single
 
 TILE_TRIGGER_N = 1_500_000
 TARGET_CORE_TX = 450_000
@@ -45,13 +45,17 @@ def _estimate_global_scale(x: np.ndarray, y: np.ndarray, prior: np.ndarray | Non
     if span <= 0.0:
         return 1.0
     if prior is not None and np.any(prior > 0):
-        pos = prior > 0
-        up, inv = np.unique(prior[pos], return_inverse=True)
-        if up.size >= 4:
+        if _cpp_mod is not None:
+            pts = _cpp_mod.ordered_centroids(x, y, prior)
+        else:
+            pos = prior > 0
+            up, inv = np.unique(prior[pos], return_inverse=True)
             cnt = np.bincount(inv, minlength=up.size).astype(np.float64)
             cx = np.bincount(inv, weights=x[pos], minlength=up.size) / np.maximum(cnt, 1.0)
             cy = np.bincount(inv, weights=y[pos], minlength=up.size) / np.maximum(cnt, 1.0)
             pts = np.column_stack([cx, cy])
+        if len(pts) >= 4:
+            cx, cy = pts.T
             if pts.shape[0] > 100_000:
                 ord_c = np.lexsort((cy, cx))
                 pts = pts[ord_c[:: max(1, pts.shape[0] // 100_000)]]
@@ -59,11 +63,14 @@ def _estimate_global_scale(x: np.ndarray, y: np.ndarray, prior: np.ndarray | Non
             d_nn = float(np.median(d[:, 1]))
             if d_nn > 0.0:
                 return 3.5 * d_nn
-    # Histogram-density fallback when no prior nuclei exist (256x256 occupied-bin median)
+    # Chunked 256x256 occupied-bin median fallback when no prior nuclei exist
     n_grid = 256
-    bx = np.clip(((x - x_min) / max(x_max - x_min, _EPS) * n_grid).astype(np.int32), 0, n_grid - 1)
-    by = np.clip(((y - y_min) / max(y_max - y_min, _EPS) * n_grid).astype(np.int32), 0, n_grid - 1)
-    occ = np.bincount(bx * n_grid + by, minlength=n_grid * n_grid)
+    occ = np.zeros(n_grid * n_grid, dtype=np.int64)
+    for a in range(0, len(x), _KNN_CHUNK):
+        b = min(a + _KNN_CHUNK, len(x))
+        bx = np.clip(((x[a:b] - x_min) / max(x_max - x_min, _EPS) * n_grid).astype(np.int32), 0, n_grid - 1)
+        by = np.clip(((y[a:b] - y_min) / max(y_max - y_min, _EPS) * n_grid).astype(np.int32), 0, n_grid - 1)
+        occ += np.bincount(bx * n_grid + by, minlength=n_grid * n_grid)
     occ_pos = occ[occ > 0]
     bin_area = (max(x_max - x_min, _EPS) / n_grid) * (max(y_max - y_min, _EPS) / n_grid)
     med_density = float(np.median(occ_pos)) / max(bin_area, _EPS)
@@ -102,81 +109,112 @@ def segment_tiled(
         ny -= 1
 
     if nx == 1 and ny == 1:
-        cid, post, diag = _segment_single(x_arr, y_arr, g_arr, z_arr, pr_arr, w_arr, backend, nt)
+        cid, post, diag = _segment_single(
+            x_arr,
+            y_arr,
+            np.asarray(g_arr, dtype=np.int64),
+            z_arr,
+            pr_arr,
+            np.ascontiguousarray(w_arr),
+            backend,
+            nt,
+        )
         return cid, post, diag
 
     x_edges = np.linspace(x_min, x_max, nx + 1)
     y_edges = np.linspace(y_min, y_max, ny + 1)
-    tx_bin = np.clip(np.floor((x_arr - x_min) / wx * nx).astype(np.int32), 0, nx - 1)
-    ty_bin = np.clip(np.floor((y_arr - y_min) / wy * ny).astype(np.int32), 0, ny - 1)
-    tile_id_arr = ty_bin * nx + tx_bin
-    n_tiles = nx * ny
-    order = np.argsort(tile_id_arr, kind="mergesort")
-    counts = np.bincount(tile_id_arr, minlength=n_tiles)
-    offsets = np.zeros(n_tiles + 1, dtype=np.int64)
-    offsets[1:] = np.cumsum(counts)
+    if _cpp_mod is not None and max(n, nx * ny) < np.iinfo(np.int32).max and math.isfinite(wx + wy):
+        order, offsets = _cpp_mod.stable_tile_rows(x_arr, y_arr, x_min, y_min, wx, wy, nx, ny)
+        counts = np.diff(offsets)
+    else:
+        tx_bin = np.clip(np.floor((x_arr - x_min) / wx * nx).astype(np.int32), 0, nx - 1)
+        ty_bin = np.clip(np.floor((y_arr - y_min) / wy * ny).astype(np.int32), 0, ny - 1)
+        tile_id_arr = ty_bin * nx + tx_bin
+        n_tiles = nx * ny
+        order = np.argsort(tile_id_arr, kind="mergesort")
+        counts = np.bincount(tile_id_arr, minlength=n_tiles)
+        offsets = np.zeros(n_tiles + 1, dtype=np.int64)
+        offsets[1:] = np.cumsum(counts)
+        del tx_bin, ty_bin, tile_id_arr
 
-    out_cid = np.zeros(n, dtype=np.int64)
-    out_post = np.ones(n, dtype=np.float64)
-    out_prio = np.zeros(n, dtype=np.int8)
     has_prior = pr_arr is not None and bool(np.any(pr_arr > 0))
     next_unanchored_id = (int(pr_arr.max()) + 1) if has_prior else 1
 
-    # Seam-crossing unanchored cells left to a neighbor: (gi, pv, w_tot, mean_post, min_mass)
     disowned: list[tuple[np.ndarray, np.ndarray, float, float, float]] = []
 
     tiles_run = 0
     tiles_converged = 0
     total_outer = 0
-    _t_r0: list[float] = []; _t_sig: list[float] = []; _t_sig_um: list[float] = []
-    _t_sig_init: list[float] = []; _t_W: list[float] = []; _t_g: list[float] = []; _t_wz: list[float] = []
+    _t_r0: list[float] = []
+    _t_sig: list[float] = []
+    _t_sig_um: list[float] = []
+    _t_sig_init: list[float] = []
+    _t_W: list[float] = []
+    _t_g: list[float] = []
+    _t_wz: list[float] = []
     backend_used = backend
 
-    for ty in range(ny):
+    def _select_tile_rows(tx: int, ty: int) -> tuple[np.ndarray, int]:
         y0, y1 = float(y_edges[ty]), float(y_edges[ty + 1])
         hy0 = y0 - halo if ty > 0 else y0 - 1.0
         hy1 = y1 + halo if ty < ny - 1 else y1 + 1.0
+        x0, x1 = float(x_edges[tx]), float(x_edges[tx + 1])
+        hx0 = x0 - halo if tx > 0 else x0 - 1.0
+        hx1 = x1 + halo if tx < nx - 1 else x1 + 1.0
+
+        parts: list[np.ndarray] = []
+        core_start = 0
+        for dy in (-1, 0, 1):
+            ny_i = ty + dy
+            if ny_i < 0 or ny_i >= ny:
+                continue
+            for dx in (-1, 0, 1):
+                nx_i = tx + dx
+                if nx_i < 0 or nx_i >= nx:
+                    continue
+                nid = ny_i * nx + nx_i
+                s0, s1 = int(offsets[nid]), int(offsets[nid + 1])
+                if s1 == s0:
+                    continue
+                idxs = order[s0:s1]
+                if dx == 0 and dy == 0:
+                    core_start = sum(len(p) for p in parts)
+                    parts.append(idxs)
+                else:
+                    sx = x_arr[idxs]
+                    sy = y_arr[idxs]
+                    m = (sx >= hx0) & (sx <= hx1) & (sy >= hy0) & (sy <= hy1)
+                    if np.any(m):
+                        parts.append(idxs[m])
+        return np.concatenate(parts), core_start
+
+    out_cid = np.zeros(n, dtype=np.int64)
+    out_post = np.ones(n, dtype=np.float64)
+    out_prio = np.zeros(n, dtype=np.int8)
+
+    for ty in range(ny):
+        y0, y1 = float(y_edges[ty]), float(y_edges[ty + 1])
         for tx in range(nx):
             tid = ty * nx + tx
             if counts[tid] == 0:
                 continue
             x0, x1 = float(x_edges[tx]), float(x_edges[tx + 1])
-            hx0 = x0 - halo if tx > 0 else x0 - 1.0
-            hx1 = x1 + halo if tx < nx - 1 else x1 + 1.0
-
-            parts = []
-            for dy in (-1, 0, 1):
-                ny_i = ty + dy
-                if ny_i < 0 or ny_i >= ny:
-                    continue
-                for dx in (-1, 0, 1):
-                    nx_i = tx + dx
-                    if nx_i < 0 or nx_i >= nx:
-                        continue
-                    nid = ny_i * nx + nx_i
-                    s0, s1 = int(offsets[nid]), int(offsets[nid + 1])
-                    if s1 == s0:
-                        continue
-                    idxs = order[s0:s1]
-                    if dx == 0 and dy == 0:
-                        parts.append(idxs)
-                    else:
-                        sx = x_arr[idxs]
-                        sy = y_arr[idxs]
-                        m = (sx >= hx0) & (sx <= hx1) & (sy >= hy0) & (sy <= hy1)
-                        if np.any(m):
-                            parts.append(idxs[m])
-            if not parts:
-                continue
-            sel = np.concatenate(parts)
-            is_core = tile_id_arr[sel] == tid
-
+            sel, core_start = _select_tile_rows(tx, ty)
             cid_t, post_t, p0_t, diag_t = _segment_single(
-                x_arr[sel], y_arr[sel], g_arr[sel],
+                x_arr[sel],
+                y_arr[sel],
+                np.asarray(g_arr[sel], dtype=np.int64),
                 None if z_arr is None else z_arr[sel],
                 None if pr_arr is None else pr_arr[sel],
-                w_arr[sel], backend, nt, preserve_prior_ids=has_prior, return_p0=True,
+                w_arr[sel],
+                backend,
+                nt,
+                preserve_prior_ids=has_prior,
+                return_p0=True,
             )
+            is_core = np.zeros(len(sel), dtype=np.bool_)
+            is_core[core_start : core_start + int(counts[tid])] = True
+
             tiles_run += 1
             if diag_t.get("converged", False):
                 tiles_converged += 1
@@ -185,7 +223,8 @@ def segment_tiled(
             if _r0_t > 0.0:
                 _t_r0.append(_r0_t)
             if "sigma_surf" in diag_t:
-                _s_t = float(diag_t["sigma_surf"]); _t_sig.append(_s_t)
+                _s_t = float(diag_t["sigma_surf"])
+                _t_sig.append(_s_t)
                 if _r0_t > 0.0:
                     _t_sig_um.append(_s_t * _r0_t)
             if "sigma_surf_init" in diag_t:
@@ -194,13 +233,13 @@ def segment_tiled(
                 _t_W.append(float(diag_t["annulus_W_med"]))
             if "annulus_g_med" in diag_t and float(diag_t["annulus_g_med"]) > 0.0:
                 _t_g.append(float(diag_t["annulus_g_med"]))
-            if "w_z" in diag_t: _t_wz.append(float(diag_t["w_z"]))
+            if "w_z" in diag_t:
+                _t_wz.append(float(diag_t["w_z"]))
             backend_used = str(diag_t.get("backend", backend_used))
 
             # 1. Determine which unanchored cells are owned by this tile's core in O(n_tile)
             un_mask = (cid_t < 0) if has_prior else (cid_t > 0)
             if np.any(un_mask):
-                # Map unanchored local IDs to compact 0..U-1 (sorted canonically: -1,-2,... or 1,2,...)
                 raw_un = (-cid_t[un_mask]) if has_prior else cid_t[un_mask]
                 uniq_u, inv_u = np.unique(raw_un, return_inverse=True)
                 n_u = uniq_u.shape[0]
@@ -238,7 +277,6 @@ def segment_tiled(
                         g_val = gids_tx[keep_tx]
                         p_val = post_t[un_mask][keep_tx]
                         c_flag = is_core[un_mask][keep_tx]
-                        # Core part: priority 2 (overwrites 0 and 1, and lower-posterior 2)
                         cm = c_flag
                         if np.any(cm):
                             gi, gv, pv = g_idx[cm], g_val[cm], p_val[cm]
@@ -247,7 +285,6 @@ def segment_tiled(
                             out_cid[gi[take]] = gv[take]
                             out_post[gi[take]] = pv[take]
                             out_prio[gi[take]] = 2
-                        # Halo tail part: priority 1 (overwrites 0 and strictly lower-posterior 1)
                         hm = ~c_flag
                         if np.any(hm):
                             gi, gv, pv = g_idx[hm], g_val[hm], p_val[hm]
@@ -257,7 +294,7 @@ def segment_tiled(
                             out_post[gi[take]] = pv[take]
                             out_prio[gi[take]] = 1
 
-            # 2. Prior-backed cells inside this tile's core: priority 3 (exact original global prior ID)
+            # 2. Prior-backed cells inside this tile's core: priority 3
             if has_prior:
                 pm = is_core & (cid_t > 0)
                 if np.any(pm):
@@ -266,7 +303,7 @@ def segment_tiled(
                     out_post[gi] = post_t[pm]
                     out_prio[gi] = 3
 
-            # 3. Any remaining core transcript still unassigned gets exact background posterior P0
+            # 3. Remaining unassigned core transcripts get exact background posterior P0
             bg_core = is_core & (~((cid_t > 0) if has_prior else np.zeros_like(is_core)))
             if np.any(bg_core):
                 gi = sel[bg_core]
@@ -275,9 +312,9 @@ def segment_tiled(
                     out_cid[gi[still_bg]] = 0
                     out_post[gi[still_bg]] = p0_t[bg_core][still_bg]
 
-    # 4. Keep each seam-crossing cell that at least two tiles left to a neighbor on overlapping
-    #    unclaimed transcripts, largest-weight first so ordering is scan-independent and asymmetric
-    #    overlaps cannot both pass the majority check.
+    del order, offsets, counts
+
+    # 4. Seam-crossing unanchored cell recovery (PR #9)
     if disowned:
         candidates = []
         for gi, pv, w_tot, mean_post, min_mass in disowned:
@@ -325,13 +362,16 @@ def segment_tiled(
                         next_unanchored_id += 1
 
     # Renumber final positive IDs compactly to 1..C_total in sorted ID order
-    pos_all = out_cid > 0
-    if np.any(pos_all):
-        _, inv = np.unique(out_cid[pos_all], return_inverse=True)
-        out_cid[pos_all] = inv + 1
-        n_cells_total = int(inv.max()) + 1
+    if _cpp_mod is not None:
+        n_cells_total = _cpp_mod.compress_positive(out_cid)
     else:
-        n_cells_total = 0
+        pos_all = out_cid > 0
+        if np.any(pos_all):
+            _, inv = np.unique(out_cid[pos_all], return_inverse=True)
+            out_cid[pos_all] = inv + 1
+            n_cells_total = int(inv.max()) + 1
+        else:
+            n_cells_total = 0
 
     diag = {
         "n_tx": int(n),

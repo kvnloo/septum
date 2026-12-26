@@ -153,7 +153,7 @@ def _query_knn_with_shell_buf_chunked(
     """
     n = pts.shape[0]
     d_out = np.empty((n, k_out + 1), dtype=np.float64)
-    nn_out = np.empty((n, k_out + 1), dtype=np.int64)
+    nn_out = np.empty((n, k_out + 1), dtype=_index_dtype(n))
     b_lo = k_b_stat // 2 + 1
     b_hi = k_b_stat + 1
     # When b_hi <= k_out + 1, the big-shell slice already fits in d_out.
@@ -260,6 +260,9 @@ def _canonicalize_prior_ids(
     Returns ``(canonical_ids, n_prior, orig_id_by_canon)`` where ``orig_id_by_canon[c - 1]``
     gives the original caller-supplied prior ID for canonical cell ``c``.
     """
+    if _cpp_mod is not None and len(prior_raw) < np.iinfo(np.int32).max:
+        depth = zc if zc is not None else np.broadcast_to(np.float64(0.0), prior_raw.shape)
+        return _cpp_mod.prior_order(prior_raw, xn, yn, depth, w, _EPS)
     pos = prior_raw > 0
     if not np.any(pos):
         return np.zeros_like(prior_raw, dtype=np.int32), 0, np.empty(0, dtype=np.int64)
@@ -319,12 +322,17 @@ def _hw_offdiag_z_from_X(X_sp: sp.csr_matrix) -> float:
     om = 1.0 - float(np.sum(p * p))
     if om <= 1e-9:
         return 0.0
-    R = X - np.outer(Nc, p)
-    wc = np.sum(R * R, axis=1) / om
+    # Reuse two rectangular workspaces in place without mutating caller-owned X.
+    U = np.array(X, dtype=np.float64, copy=True)
+    U2 = np.empty_like(U)
+    np.multiply(Nc[:, None], p[None, :], out=U2)
+    np.subtract(U, U2, out=U)
+    np.multiply(U, U, out=U2)
+    wc = np.sum(U2, axis=1) / om
     u = 1.0 / np.sqrt(p + 1.0 / float(ng))
-    U = R * u[None, :]
+    U *= u[None, :]
     q = p * u
-    U2 = U * U
+    np.multiply(U, U, out=U2)
     q2 = q * q
     w2 = wc * wc
     if nc <= ng:
@@ -339,17 +347,21 @@ def _hw_offdiag_z_from_X(X_sp: sp.csr_matrix) -> float:
             + (sw * sw) * (qq * qq)
             - float(np.sum(T_aa * T_aa))
         )
+        del G
         s2_c = np.sum(U2, axis=1)
-        sum_V = float(np.sum(s2_c * s2_c + 2.0 * wc * (uq * uq) + w2 * (qq * qq))) - float(
-            np.sum((U2 + np.outer(wc, q2)) ** 2)
-        )
+        cross = np.outer(wc, q2)
+        np.add(U2, cross, out=cross)
+        np.square(cross, out=cross)
+        sum_V = float(np.sum(s2_c * s2_c + 2.0 * wc * (uq * uq) + w2 * (qq * qq))) - float(np.sum(cross))
+        v_aa = np.sum(cross, axis=0)
+        del cross
         S_off = sum_T2 - sum_V
-        Uq = U * q[None, :]
+        U *= q[None, :]
         M1 = U2 @ U2.T
-        v_aa = np.sum((U2 + np.outer(wc, q2)) ** 2, axis=0)
         sw2 = float(np.sum(w2))
         q4 = float(np.sum(q2 * q2))
-        Bw = Uq * np.sqrt(2.0 * np.maximum(wc, 0.0))[:, None]
+        U *= np.sqrt(2.0 * np.maximum(wc, 0.0))[:, None]
+        Bw = U
         t_v2 = (
             float(np.sum(M1 * M1))
             + float(np.sum((Bw @ Bw.T) ** 2))
@@ -422,31 +434,43 @@ def _compute_local_annulus_reach(
     anc_c0: np.ndarray | None = None,
     unanc_xy: np.ndarray | None = None,
     raw_out: list | None = None,
+    planar=None,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Local area-conserving disk-annulus reach (W_c, g_loc) in normalized coordinates."""
     if n_pr <= 0 or pts2_n.shape[0] <= 1:
         return np.zeros(max(n_pr, 0), dtype=np.float64), np.zeros(max(n_pr, 0), dtype=np.float64)
     n = pts2_n.shape[0]
-    x = pts2_n[:, 0]; y = pts2_n[:, 1]
-    ord_e = np.lexsort((y, x))
-    xs, ys = x[ord_e], y[ord_e]
-    diff = np.empty(n, dtype=np.bool_); diff[0] = True
-    diff[1:] = (xs[1:] != xs[:-1]) | (ys[1:] != ys[:-1])
-    uid_s = np.cumsum(diff) - 1
-    uid = np.empty(n, dtype=np.int64); uid[ord_e] = uid_s
-    u_n = int(uid_s[-1]) + 1
-    if u_n <= 1:
-        return np.zeros(n_pr, dtype=np.float64), np.zeros(n_pr, dtype=np.float64)
-    mult = np.bincount(uid, minlength=u_n).astype(np.float64)
-    ux = xs[diff]; uy = ys[diff]
+    if planar is not None:
+        uid = planar.uid
+        u_n = len(planar.xy)
+        if u_n <= 1:
+            return np.zeros(n_pr, dtype=np.float64), np.zeros(n_pr, dtype=np.float64)
+        mult = np.bincount(uid, minlength=u_n).astype(np.float64)
+    else:
+        x = pts2_n[:, 0]; y = pts2_n[:, 1]
+        ord_e = np.lexsort((y, x))
+        xs, ys = x[ord_e], y[ord_e]
+        diff = np.empty(n, dtype=np.bool_); diff[0] = True
+        diff[1:] = (xs[1:] != xs[:-1]) | (ys[1:] != ys[:-1])
+        uid_s = np.cumsum(diff) - 1
+        uid = np.empty(n, dtype=np.int64); uid[ord_e] = uid_s
+        u_n = int(uid_s[-1]) + 1
+        if u_n <= 1:
+            return np.zeros(n_pr, dtype=np.float64), np.zeros(n_pr, dtype=np.float64)
+        mult = np.bincount(uid, minlength=u_n).astype(np.float64)
+        ux = xs[diff]; uy = ys[diff]
 
     kk = min(max(int(k_d), 1), u_n - 1)
     if d_kd_pre is not None and u_n == n:
         a_site: np.ndarray | None = None
         a_tx = (d_kd_pre * d_kd_pre) / float(kk)
     else:
-        du, _ = cKDTree(np.column_stack([ux, uy])).query(np.column_stack([ux, uy]), k=kk + 1, workers=nt)
-        a_site = (du[:, kk] ** 2) / float(kk)
+        if planar is not None:
+            planar.terminal(kk + 1)
+            a_site = (planar.distance ** 2) / float(kk)
+        else:
+            du, _ = cKDTree(np.column_stack([ux, uy])).query(np.column_stack([ux, uy]), k=kk + 1, workers=nt)
+            a_site = (du[:, kk] ** 2) / float(kk)
         a_tx = a_site[uid] / mult[uid]
 
     pos = prior_c > 0
@@ -511,36 +535,47 @@ def _compute_local_annulus_reach(
         lB = np.log(np.maximum(B_raw, _EPS))
         lG = np.log(np.maximum(g_raw, _EPS))
         b_pos = B_raw > 0.0
-        def _med_b(cols: np.ndarray) -> np.ndarray:
-            msk = b_pos[cols]
-            out = lB.copy()
-            any_ok = np.any(msk, axis=1)
-            if np.any(any_ok):
-                c_ok = cols[any_ok]
-                out[any_ok] = np.nanmedian(np.where(msk[any_ok], lB[c_ok], np.nan), axis=1)
-            return out
-        k0 = scales[0]
-        cur_A = np.median(lA[cnn[:, :k0]], axis=1)
-        cur_B = _med_b(cnn[:, :k0])
-        cur_G = np.median(lG[cnn[:, :k0]], axis=1)
-        alive = np.ones(n_pr, dtype=np.bool_)
-        hist_A = [cur_A]; hist_B = [cur_B]
-        for si in range(len(scales) - 1):
-            ka = scales[si]; kb = scales[si + 1]
-            ann_A = np.median(lA[cnn[:, ka:kb]], axis=1)
-            ann_B = _med_b(cnn[:, ka:kb])
-            se_ann = sd_log / math.sqrt(float(kb - ka))
-            for sj in range(si + 1):
-                se_d = math.sqrt((sd_log * sd_log) / float(scales[sj]) + se_ann * se_ann)
-                alive &= (np.abs(ann_A - hist_A[sj]) <= z_lep * se_d) & (np.abs(ann_B - hist_B[sj]) <= z_lep * se_d)
-            if not np.any(alive):
-                break
-            nxt_A = np.median(lA[cnn[:, :kb]], axis=1)
-            nxt_B = _med_b(cnn[:, :kb])
-            cur_A = np.where(alive, nxt_A, cur_A)
-            cur_B = np.where(alive, nxt_B, cur_B)
-            cur_G = np.where(alive, np.median(lG[cnn[:, :kb]], axis=1), cur_G)
-            hist_A.append(nxt_A); hist_B.append(nxt_B)
+        if planar is not None and _cpp_mod is not None:
+            crit = np.zeros((len(scales), len(scales)), dtype=np.float64)
+            for j in range(1, len(scales)):
+                se_ann = sd_log / math.sqrt(float(scales[j] - scales[j - 1]))
+                for t in range(j):
+                    se_d = math.sqrt((sd_log * sd_log) / float(scales[t]) + se_ann * se_ann)
+                    crit[j, t] = z_lep * se_d
+            cur_A, cur_B, cur_G = _cpp_mod.planar_medians(
+                cnn, np.asarray(scales, dtype=np.int64), crit, lA, lB, lG, b_pos, nt
+            )
+        else:
+            def _med_b(cols: np.ndarray) -> np.ndarray:
+                msk = b_pos[cols]
+                out = lB.copy()
+                any_ok = np.any(msk, axis=1)
+                if np.any(any_ok):
+                    c_ok = cols[any_ok]
+                    out[any_ok] = np.nanmedian(np.where(msk[any_ok], lB[c_ok], np.nan), axis=1)
+                return out
+            k0 = scales[0]
+            cur_A = np.median(lA[cnn[:, :k0]], axis=1)
+            cur_B = _med_b(cnn[:, :k0])
+            cur_G = np.median(lG[cnn[:, :k0]], axis=1)
+            alive = np.ones(n_pr, dtype=np.bool_)
+            hist_A = [cur_A]; hist_B = [cur_B]
+            for si in range(len(scales) - 1):
+                ka = scales[si]; kb = scales[si + 1]
+                ann_A = np.median(lA[cnn[:, ka:kb]], axis=1)
+                ann_B = _med_b(cnn[:, ka:kb])
+                se_ann = sd_log / math.sqrt(float(kb - ka))
+                for sj in range(si + 1):
+                    se_d = math.sqrt((sd_log * sd_log) / float(scales[sj]) + se_ann * se_ann)
+                    alive &= (np.abs(ann_A - hist_A[sj]) <= z_lep * se_d) & (np.abs(ann_B - hist_B[sj]) <= z_lep * se_d)
+                if not np.any(alive):
+                    break
+                nxt_A = np.median(lA[cnn[:, :kb]], axis=1)
+                nxt_B = _med_b(cnn[:, :kb])
+                cur_A = np.where(alive, nxt_A, cur_A)
+                cur_B = np.where(alive, nxt_B, cur_B)
+                cur_G = np.where(alive, np.median(lG[cnn[:, :kb]], axis=1), cur_G)
+                hist_A.append(nxt_A); hist_B.append(nxt_B)
         A_loc = np.exp(cur_A)
         g_loc = np.exp(cur_G)
         B_loc = np.where(b_pos, np.exp(cur_B), 0.0)
@@ -625,7 +660,7 @@ def _repool_type_aware_reach(
     cnn: np.ndarray,
     kernels: Any = None,
 ) -> np.ndarray:
-    """Cell-type-aware Lepski pooling of fixed upfront (A_nuc, B_raw) vs spatial pool via C++ OpenMP."""
+    """Cell-type-aware Lepski pooling of fixed upfront (A_nuc, B_raw) vs spatial pool via C++ threads."""
     n_pr = int(A_nuc.shape[0])
     k_lim = int(cnn.shape[1])
     scales: list[int] = []
@@ -1320,7 +1355,7 @@ def _discover_density_peaks(
     s_gene: float = 0.0,
 ) -> np.ndarray:
     """Discover non-maximum-suppressed local density peaks above local ``lam_thresh``."""
-    is_max, _ = kernels.find_local_maxima_and_prior_cover(nn, log_lam_s, prior, n_threads)
+    is_max, _ = nn.cover(log_lam_s, prior) if hasattr(nn, "cover") else kernels.find_local_maxima_and_prior_cover(nn, log_lam_s, prior, n_threads)
     cand_idx = np.nonzero(is_max & (lam > lam_thresh))[0]
     if cand_idx.size == 0:
         return np.empty(0, dtype=np.int64)
@@ -1375,7 +1410,7 @@ def _discover_density_peaks(
             w_tot_pk = np.sum(w_site[nb_u], axis=1)
             bias_diag = np.sum(b_site[nb_u], axis=1)
         else:
-            nn_pk = nn[cand_idx]
+            nn_pk = nn.rows(cand_idx) if hasattr(nn, "rows") else nn[cand_idx]
             rows = np.repeat(np.arange(m_pk, dtype=np.int32), k_use)
             nb_flat = nn_pk.ravel()
             mat = sp.csr_matrix((ws[nb_flat] * idf[g[nb_flat]], (rows, g[nb_flat])), shape=(m_pk, n_genes), dtype=np.float64)
@@ -1687,6 +1722,199 @@ def _canonicalize_axes(x: np.ndarray, y: np.ndarray, w: np.ndarray) -> tuple[np.
     return (y, x) if _second(y) > _second(x) else (x, y)
 
 
+
+def _index_dtype(n: int):
+    # Query IDs lie in [0, n); leave room for index n used by SciPy for a miss.
+    return np.int32 if n <= np.iinfo(np.int32).max else np.int64
+
+
+def _compact_graph(pts: np.ndarray, k: int, nt: int):
+    """Keep all k neighbors in query order with compact int32 indices when n fits."""
+    n = len(pts)
+    tree = cKDTree(pts)
+    dist = np.empty((n, k), dtype=np.float64)
+    nn = np.empty((n, k), dtype=_index_dtype(n))
+
+    def run(a: int, b: int, workers: int) -> None:
+        d, ix = tree.query(pts[a:b], k=k, workers=workers)
+        dist[a:b] = d.reshape(b - a, k)
+        nn[a:b] = ix.reshape(b - a, k)
+
+    _run_chunked_pool(n, _KNN_CHUNK, nt, run)
+    return dist, nn
+
+
+def _local_fields(tree, pts: np.ndarray, k: int, loc: np.ndarray, peak: np.ndarray, scale: np.ndarray, nt: int):
+    """Broadcast local null fields in chunks without materializing full N-by-k temporaries."""
+    loc = 1.0 - np.clip(loc, 0.0, 1.0 - _EPS)
+    peak = 1.0 - np.clip(peak, 0.0, 1.0 - _EPS)
+    n = len(pts)
+    s = np.empty(n, dtype=np.float64)
+    p = np.empty_like(s)
+    lam = np.empty_like(s)
+
+    def run(a: int, b: int, workers: int) -> None:
+        ix = tree.query(pts[a:b], k=k, workers=workers)[1].reshape(b - a, k)
+        s[a:b] = 1.0 - np.prod(loc[ix], axis=1)
+        p[a:b] = 1.0 - np.prod(peak[ix], axis=1)
+        lam[a:b] = scale[ix[:, 0]]
+
+    _run_chunked_pool(n, _KNN_CHUNK, nt, run)
+    return s, p, lam
+
+
+class _Planar:
+    """Exact 2D unique-site neighbor index using SciPy cKDTree + C++20 sparse site products."""
+
+    def __init__(self, pts: np.ndarray, k: int, nt: int):
+        x = pts[:, 0]
+        y = pts[:, 1]
+        self.sorted = bool(np.all((x[:-1] < x[1:]) | ((x[:-1] == x[1:]) & (y[:-1] <= y[1:]))))
+        if self.sorted:
+            start = np.r_[True, (x[1:] != x[:-1]) | (y[1:] != y[:-1])]
+            if np.any(
+                (~start[1:])
+                & (
+                    (np.signbit(x[1:]) != np.signbit(x[:-1]))
+                    | (np.signbit(y[1:]) != np.signbit(y[:-1]))
+                )
+            ):
+                self.xy, self.uid = np.unique(pts, axis=0, return_inverse=True)
+                self.uid = self.uid.ravel()
+            else:
+                self.xy = pts[start] if not np.all(start) else pts
+                self.uid = np.cumsum(start, dtype=np.int32) - 1
+        else:
+            self.xy, self.uid = np.unique(pts, axis=0, return_inverse=True)
+            self.uid = self.uid.ravel()
+        self.k = min(k, len(self.xy) - 1)
+        self.nt = nt
+        self.tree = None
+        self.full = self.short = self.distance = None
+        self.span = 0
+
+    def terminal(self, count: int):
+        if self.span != count:
+            self.rank(count)
+            self.span = count
+        return self.distance
+
+    def rank(self, count: int):
+        if count == 3 and self.short is not None and self.short.shape[1] == 3:
+            return self.short
+        if self.full is None:
+            size = self.k + 1 if len(self.xy) < len(self.uid) else count
+            size = min(len(self.xy), max(count, size))
+            n_u = len(self.xy)
+            if self.tree is None:
+                self.tree = cKDTree(self.xy)
+            rows = np.empty((n_u, size), dtype=np.int32)
+            kth = np.empty(n_u, dtype=np.float64)
+            for lo in range(0, n_u, _KNN_CHUNK):
+                hi = min(n_u, lo + _KNN_CHUNK)
+                dd, ii = self.tree.query(self.xy[lo:hi], k=size, workers=self.nt)
+                if size == 1:
+                    dd = dd[:, None]
+                    ii = ii[:, None]
+                rows[lo:hi] = ii
+                kth[lo:hi] = dd[:, -1]
+            short = rows[:, :3] if size > 3 else rows
+            self.full, self.short, self.distance = rows, short, kth
+        if count == 3 and self.short.shape[1] == 3:
+            return self.short
+        if count != self.full.shape[1]:
+            raise ValueError("rank was not included in this planar packet")
+        return self.full
+
+    def sums(self, z: np.ndarray, w: np.ndarray, signal: np.ndarray) -> tuple[float, float]:
+        n = len(self.xy)
+        k = self.k
+        if n <= k + 1:
+            return 0.0, 0.0
+        nn = self.rank(k + 1)
+        X = sp.csr_matrix((w, (self.uid, z)), shape=(n, len(signal)))
+        X.sum_duplicates()
+        mass = np.asarray(X.sum(axis=1)).ravel()
+        R, W = _cpp_mod.planar_products(nn, X.indptr, X.indices, X.data, mass, signal, self.nt)
+        more = np.flatnonzero(np.diff(X.indptr) > 1)
+        for a in range(0, len(more), _KNN_CHUNK):
+            i = more[a : a + _KNN_CHUNK]
+            col = nn[i, 1:].ravel()
+            row = np.repeat(np.arange(len(i), dtype=np.int32), k)
+            A = sp.csr_matrix((np.ones(len(row)), (row, col)), shape=(len(i), n))
+            R[i] = X[i].multiply(A @ X).dot(signal)
+        return float(R.sum()), float(W.sum())
+
+
+def _site_sums(pts: np.ndarray, g: np.ndarray, w: np.ndarray, weights: np.ndarray, k: int, nt: int) -> tuple[float, float]:
+    """Chunked sparse site-mixture homophily fallback when C++ planar index is unavailable."""
+    xy, inv = np.unique(pts, axis=0, return_inverse=True)
+    n = len(xy)
+    if n <= k + 1:
+        return 0.0, 0.0
+    tree = cKDTree(xy)
+    X = sp.csr_matrix((w, (inv, g)), shape=(n, len(weights)), dtype=np.float64)
+    X.sum_duplicates()
+    sums = np.asarray(X.sum(axis=1)).ravel()
+    R = np.empty(n, dtype=np.float64)
+    W = np.empty_like(R)
+    for a in range(0, n, _KNN_CHUNK):
+        b = min(n, a + _KNN_CHUNK)
+        nn = tree.query(xy[a:b], k=k + 1, workers=nt)[1]
+        col = nn[:, 1:].ravel().astype(_index_dtype(n))
+        row = np.repeat(np.arange(b - a, dtype=np.int32), k)
+        A = sp.csr_matrix((np.ones(len(row)), (row, col)), shape=(b - a, n))
+        R[a:b] = X[a:b].multiply(A @ X).dot(weights)
+        W[a:b] = sums[a:b] * (A @ sums)
+    return float(R.sum()), float(W.sum())
+
+
+class _NativeGraph:
+    def __init__(self, p: np.ndarray, k: int, wide: int | None, nt: int, kernels):
+        self.nt = nt
+        self.kernels = kernels
+        if wide:
+            self.dist, self.rank, self.tail = _query_knn_with_shell_buf_chunked(cKDTree(p), p, k - 1, wide - 1, nt)
+        else:
+            self.dist, self.rank = _compact_graph(p, k, nt)
+            self.tail = None
+        self.shape = self.rank.shape
+
+    def shells(self, u: int, inner: int, outer: int, scale: float):
+        z = _compute_shell_log_r2_chunked(self.dist, self.tail, inner, outer, scale, n_threads=self.nt, scale_d_out=True)
+        self.tail = None
+        return z
+
+    def unit(self, factor: float, divide: bool = False) -> None:
+        if divide:
+            self.dist /= factor
+        else:
+            self.dist *= factor
+
+    def radius(self, r: int) -> np.ndarray:
+        return self.dist[:, r].copy()
+
+    def moments(self, g, w, prob, r, z=None, median: float = 0.0):
+        if z is not None:
+            return self.kernels.z_split_homophily_sums(self.rank, z, g, w, prob, r, median, self.nt)
+        return self.kernels.pearson_homophily_sums(self.rank, g, w, prob, r, self.nt)
+
+    def cover(self, value, label):
+        return self.kernels.find_local_maxima_and_prior_cover(self.rank, value, label, self.nt)
+
+    def density(self, w, r, h):
+        return self.kernels.compute_density_and_smooth(self.dist, self.rank, w, r, h, self.nt)
+
+    def owners(self, seeds, fixed, r):
+        return self.kernels.seed_peak_owners(seeds, self.rank, fixed, r)
+
+    def rows(self, idx, offset: int = 0, count: int | None = None):
+        return self.rank[idx, offset : None if count is None else offset + count]
+
+    def close(self) -> None:
+        self.rank = self.dist = self.tail = None
+
+
 def _segment_single(
     x_arr: np.ndarray,
     y_arr: np.ndarray,
@@ -1715,8 +1943,12 @@ def _segment_single(
             {"n_tx": n, "n_cells": 0, "backend": backend_used, "converged": True, "nan_count": 0},
         )
 
-    _, g_compact = np.unique(g_arr, return_inverse=True)
-    g_compact = g_compact.astype(np.int32)
+    if kernels is _cpp_mod and n < np.iinfo(np.int32).max:
+        g_compact = kernels.encoded(g_arr)
+    else:
+        _, g_compact = np.unique(g_arr, return_inverse=True)
+        g_compact = g_compact.astype(np.int32)
+    del g_arr
     n_genes = int(g_compact.max()) + 1
     g_freq = np.bincount(g_compact, weights=w_arr, minlength=n_genes)
 
@@ -1732,10 +1964,12 @@ def _segment_single(
     pre_scale_xy = _pow2_scale(raw_max_xy)
     x_pre = x_arr / pre_scale_xy
     y_pre = y_arr / pre_scale_xy
+    del x_arr, y_arr
 
     # Translation-invariant centering
     x_c = x_pre - float(np.median(np.unique(x_pre)))
     y_c = y_pre - float(np.median(np.unique(y_pre)))
+    del x_pre, y_pre
     max_abs_xy = max(float(np.max(np.abs(x_c))), float(np.max(np.abs(y_c))))
     if max_abs_xy <= 0.0:
         return _pack_ret(
@@ -1747,6 +1981,7 @@ def _segment_single(
     post_scale_xy = _pow2_scale(max_abs_xy)
     x_s = x_c / post_scale_xy
     y_s = y_c / post_scale_xy
+    del x_c, y_c
     x_s, y_s = _canonicalize_axes(x_s, y_s, w_arr)
     span_xy = math.hypot(float(np.ptp(x_s)), float(np.ptp(y_s)))
 
@@ -1755,9 +1990,11 @@ def _segment_single(
         z_pre_scale = _pow2_scale(float(np.max(np.abs(z_arr))))
         z_pre = z_arr / z_pre_scale
         z_c = z_pre - float(np.median(np.unique(z_pre)))
+        del z_pre
     else:
         z_pre_scale = 1.0
         z_c = np.zeros(n, dtype=np.float64)
+    del z_arr
     has_prior = pr_arr is not None and bool(np.any(pr_arr > 0))
 
     # Canonical row ordering: injective relabel- & permutation-invariant gene spatial signature
@@ -1772,9 +2009,15 @@ def _segment_single(
     # Exact duplicate rows may differ only in prior label; break those ties by geometry-canonical prior IDs.
     pr_key = _canonicalize_prior_ids(pr_arr, x_s, y_s, z_c, w_arr)[0] if has_prior else np.zeros(n, dtype=np.int32)
     g_freq_r = np.round(g_freq, 10)
-    row_order = np.lexsort((w_arr, pr_key, g_mr2[g_compact], g_my[g_compact], g_mx[g_compact], g_freq_r[g_compact], z_c, y_s, x_s))
+    if kernels is _cpp_mod:
+        row_order = kernels.canonical(x_s, y_s, z_c, g_compact, g_freq_r, g_mx, g_my, g_mr2, pr_key, w_arr, nt)
+    else:
+        row_order = np.lexsort((w_arr, pr_key, g_mr2[g_compact], g_my[g_compact], g_mx[g_compact], g_freq_r[g_compact], z_c, y_s, x_s))
+    del pr_key
     xs = np.ascontiguousarray(x_s[row_order], dtype=np.float64)
+    del x_s
     ys = np.ascontiguousarray(y_s[row_order], dtype=np.float64)
+    del y_s
     if has_z_input:
         zs_raw = z_c[row_order]
         z_max_abs = float(np.max(np.abs(zs_raw)))
@@ -1786,12 +2029,14 @@ def _segment_single(
         e_post = min(max(e_max + e_std, _F64_INFO.minexp), _F64_INFO.maxexp - 1)
         z_post_scale = math.ldexp(1.0, e_post)
         zn = np.ascontiguousarray(zs_raw / z_post_scale, dtype=np.float64)
+        del zs_raw
     else:
         z_post_scale = 1.0
         zn = None
     gs = np.ascontiguousarray(g_compact[row_order], dtype=np.int32)
     ws = np.ascontiguousarray(w_arr[row_order], dtype=np.float64)
     prs_raw = np.ascontiguousarray(pr_arr[row_order], dtype=np.int64) if has_prior else np.zeros(n, dtype=np.int64)
+    del pr_arr, w_arr, z_c, g_compact
     # O(N) post-lexsort coalescing of identical (x, y, [z], gene, prior) records (summing weights):
     # zero extra sort, zero extra struct memory, exact split-row invariance (ARI = 1.0 even for unequal splits).
     _coal_inv_s = None
@@ -1826,7 +2071,11 @@ def _segment_single(
     pts2_raw = np.ascontiguousarray(np.column_stack([xs, ys]), dtype=np.float64)
     has_dup_xy = bool(np.any((xs[1:] == xs[:-1]) & (ys[1:] == ys[:-1])))
     if has_dup_xy:
-        u_pts, site_inv = np.unique(pts2_raw, axis=0, return_inverse=True)
+        # Canonical order is already lexicographic in (xs, ys).
+        start = np.r_[True, (xs[1:] != xs[:-1]) | (ys[1:] != ys[:-1])]
+        site_inv = np.cumsum(start, dtype=np.int64) - 1
+        u_pts = pts2_raw[start]
+        del start
         n_sites = u_pts.shape[0]
         if n_sites < n and n_sites >= 3:
             w_site = np.ascontiguousarray(np.bincount(site_inv, weights=ws, minlength=n_sites), dtype=np.float64)
@@ -1835,54 +2084,44 @@ def _segment_single(
             ks_b = min(2 * ks_g, n_sites - 1)
             k_s_stat = min(max(2, ks_d // 2), ks_g)
             k_b_stat = ks_b
-            du_raw, nnu, bu_raw = _query_knn_with_shell_buf_chunked(cKDTree(u_pts), u_pts, ks_g, k_b_stat, nt)
-            r0 = float(np.median(du_raw[:, ks_d]))
+            gu = _NativeGraph(u_pts, ks_g + 1, k_b_stat + 1, nt, kernels)
+            r0 = float(np.median(gu.radius(ks_d)))
             if r0 <= 0.0:
                 r0 = span_xy / math.sqrt(float(n_sites))
-            ys_u, yb_u = _compute_shell_log_r2_chunked(
-                du_raw, bu_raw, k_s_stat, k_b_stat, r0, n_threads=nt, scale_d_out=True
-            )
-            del bu_raw
-            du_n = du_raw
-            lam_u, log_lam_su = kernels.compute_density_and_smooth(du_n, nnu, w_site, ks_d, 1.0, nt)
+            ys_u, yb_u = gu.shells(ks_g + 1, k_s_stat, k_b_stat, r0)
+            lam_u, log_lam_su = gu.density(w_site, ks_d, 1.0)
             lam2 = np.ascontiguousarray(lam_u[site_inv], dtype=np.float64)
             log_lam2_s = np.ascontiguousarray(log_lam_su[site_inv], dtype=np.float64)
-            rk_stat = np.ascontiguousarray(du_n[:, ks_d], dtype=np.float64)
+            rk_stat = gu.radius(ks_d)
             rk_stat_n = rk_stat[site_inv]
             log_r2_s_n = np.ascontiguousarray(ys_u[site_inv], dtype=np.float64)
             log_r2_b_n = np.ascontiguousarray(yb_u[site_inv], dtype=np.float64)
             k_d_stat = ks_d
             n_stat = n_sites
-            del du_raw, du_n, nnu, ys_u, yb_u, lam_u, log_lam_su, u_pts, site_inv, w_site
+            gu.close()
+            del gu, ys_u, yb_u, lam_u, log_lam_su, u_pts, site_inv, w_site
         else:
             has_dup_xy = False
 
     if not has_dup_xy:
         k_s_stat = min(max(2, k_d // 2), k_g)
         k_b_stat = min(2 * k_g, n - 1)
-        d2_raw, nn2, b2_raw = _query_knn_with_shell_buf_chunked(cKDTree(pts2_raw), pts2_raw, k_g, k_b_stat, nt)
-        rk_raw = d2_raw[:, k_d]
+        g2 = _NativeGraph(pts2_raw, k_g + 1, k_b_stat + 1, nt, kernels)
+        rk_raw = g2.radius(k_d)
         r0 = float(np.median(rk_raw))
         if r0 <= 0.0:
             pos_rk = rk_raw[rk_raw > 0.0]
             r0 = float(np.median(pos_rk)) if pos_rk.size > 0 else span_xy / math.sqrt(float(n))
-        log_r2_s_n, log_r2_b_n = _compute_shell_log_r2_chunked(
-            d2_raw, b2_raw, k_s_stat, k_b_stat, r0, n_threads=nt, scale_d_out=True
-        )
-        del b2_raw, rk_raw
-        d2_n = d2_raw
-        lam2, log_lam2_s = kernels.compute_density_and_smooth(d2_n, nn2, ws, k_d, 1.0, nt)
-        rk_stat = np.ascontiguousarray(d2_n[:, k_d], dtype=np.float64)
+        log_r2_s_n, log_r2_b_n = g2.shells(k_g + 1, k_s_stat, k_b_stat, r0)
+        del rk_raw
+        lam2, log_lam2_s = g2.density(ws, k_d, 1.0)
+        rk_stat = g2.radius(k_d)
         rk_stat_n = rk_stat
         k_d_stat = k_d
         n_stat = n
-        del d2_raw
     else:
-        d2_raw, nn2 = cKDTree(pts2_raw).query(pts2_raw, k=k_g + 1, workers=nt)
-        nn2 = np.ascontiguousarray(nn2, dtype=np.int64)
-        d2_raw /= r0
-        d2_n = d2_raw
-        del d2_raw
+        g2 = _NativeGraph(pts2_raw, k_g + 1, None, nt, kernels)
+        g2.unit(r0, divide=True)
 
     xn = xs / r0
     yn = ys / r0
@@ -1909,7 +2148,7 @@ def _segment_single(
     p_global = g_freq / max(w_tot, _EPS)
     if n_genes > 1:
         wg = np.ascontiguousarray(1.0 / (p_global + 1.0 / float(n_genes)), dtype=np.float64)
-        s_edge, w_edge, w2_edge = kernels.pearson_homophily_sums(nn2, gs, ws, wg, k_d, nt)
+        s_edge, w_edge, w2_edge = g2.moments(gs, ws, wg, k_d)
         mu_p = float(np.sum((p_global ** 2) * wg))
         e_edge = w_edge * mu_p
         var_p = float(np.sum((p_global ** 2) * (wg ** 2)) - mu_p * mu_p)
@@ -1929,8 +2168,10 @@ def _segment_single(
     else:
         prior_c, n_pr, orig_prior_by_canon = np.zeros(n, dtype=np.int32), 0, np.empty(0, dtype=np.int64)
 
-    is_max2, _ = kernels.find_local_maxima_and_prior_cover(nn2, log_lam2_s, prior_c, nt)
+    del prs_raw, g_freq
+    is_max2, _ = g2.cover(log_lam2_s, prior_c)
     m_idx = np.nonzero(is_max2)[0].astype(np.int64)
+    del is_max2, _
     if m_idx.size == 0:
         m_idx = np.arange(0, n, max(1, n // 64), dtype=np.int64)
 
@@ -2069,17 +2310,11 @@ def _segment_single(
 
     # Smoothly broadcast local null field to all N molecules via noisy-OR over k_b nearest maxima (SO(2) invariant)
     k_b = min(12, n_m)
-    _, nm_k = m_tree.query(pts2_n, k=k_b, workers=nt)
-    if k_b == 1:
-        nm_k = nm_k[:, None]
-    nm_1 = nm_k[:, 0]
-    s_loc_i = np.ascontiguousarray(1.0 - np.prod(1.0 - np.clip(s_loc_m[nm_k], 0.0, 1.0 - _EPS), axis=1), dtype=np.float64)
     z_crit_m = math.sqrt(2.0 * math.log(max(float(n_m), float(n_genes), 20.0)))
     s_gn_pt_m = 1.0 / (1.0 + np.exp(-np.clip(0.5 * (np.maximum(0.0, z_gn_m) ** 2 - z_crit_m ** 2), -50.0, 50.0)))
-    s_gn_pk_i = np.ascontiguousarray(1.0 - np.prod(1.0 - np.clip(s_gn_pt_m[nm_k], 0.0, 1.0 - _EPS), axis=1), dtype=np.float64)
-    lam_meso_i = np.ascontiguousarray(lam_meso_m[nm_1], dtype=np.float64)
+    s_loc_i, s_gn_pk_i, lam_meso_i = _local_fields(m_tree, pts2_n, k_b, s_loc_m, s_gn_pt_m, lam_meso_m, nt)
     bf_gate_loc_i = np.minimum(0.0, np.log(np.maximum(s_loc_i, _EPS) / np.maximum(1.0 - s_loc_i, _EPS)))
-    del tree_meso, m_tree, nm_k, nm_1
+    del tree_meso, m_tree
 
     # Global summary diagnostics derived strictly from local statistics (no separate global switch)
     z_space = float(np.max(np.maximum(z_sp_m, z_med_sp))) if n_m > 0 else 0.0
@@ -2094,6 +2329,8 @@ def _segment_single(
     s_signal = float(np.max(s_loc_m)) if n_m > 0 else 0.0
     _w_sig = np.ascontiguousarray(ws * s_loc_i, dtype=np.float64)
     _sw_sig = float(kernels.deterministic_sum_1d(_w_sig))
+    can_index = kernels is _cpp_mod and n < np.iinfo(np.int32).max
+    planar = None
     if _sw_sig > 1e-12:
         _r_fac = _wquant_1d(rk_stat_n, _w_sig, 0.5, 1.0, kernels)
         if _r_fac > 1e-9 and abs(_r_fac - 1.0) > 1e-9:
@@ -2102,8 +2339,8 @@ def _segment_single(
             r0_diag = _clamp_overflow((r0 * post_scale_xy) * pre_scale_xy)
             xn *= _inv_f
             yn *= _inv_f
-            pts2_n = np.ascontiguousarray(pts2_n * _inv_f, dtype=np.float64)
-            d2_n = np.ascontiguousarray(d2_n * _inv_f, dtype=np.float64)
+            pts2_n *= _inv_f
+            g2.unit(_inv_f)
             rk_stat_n = np.ascontiguousarray(rk_stat_n * _inv_f, dtype=np.float64)
             lam_meso_i = np.ascontiguousarray(lam_meso_i * (_r_fac * _r_fac), dtype=np.float64)
             if n_pr > 0:
@@ -2117,14 +2354,16 @@ def _segment_single(
                 lam2 = np.ascontiguousarray(lam2 * (_r_fac * _r_fac), dtype=np.float64)
                 log_lam2_s = np.ascontiguousarray(log_lam2_s + 2.0 * math.log(_r_fac), dtype=np.float64)
             else:
-                lam2, log_lam2_s = kernels.compute_density_and_smooth(d2_n, nn2, ws, k_d, 1.0, nt)
+                lam2, log_lam2_s = g2.density(ws, k_d, 1.0)
         _area_all = ws / np.maximum(lam2, _EPS)
         _ac_sig = _wquant_1d(_area_all, _w_sig, _AREA_PCT / 100.0, float(np.percentile(_area_all, _AREA_PCT)), kernels)
         area_capped = np.ascontiguousarray(np.minimum(_area_all, _ac_sig), dtype=np.float64)
+        del _area_all
         lam_ref = _sw_sig / max(float(kernels.deterministic_sum_1d(np.ascontiguousarray(s_loc_i * area_capped, dtype=np.float64))), _EPS)
         _lr2 = 2.0 * np.log(np.maximum(rk_stat_n, 1e-6))
         _ml = _wquant_1d(_lr2, _w_sig, 0.5, 0.0, kernels)
         _md = _wquant_1d(np.abs(_lr2 - _ml), _w_sig, 0.5, 0.0, kernels)
+        del _lr2
         v_obs_rob = (_MAD_TO_STD * _md) ** 2
         v_excess = max(0.0, v_obs_rob - psi1)
         r_dens = s_space * v_excess / max(v_excess + psi1, _EPS)
@@ -2132,24 +2371,13 @@ def _segment_single(
         if n_genes > 1 and s_gene > 1e-6:
             _wg_s = np.ascontiguousarray(1.0 / (p_global + 1.0 / float(n_genes)), dtype=np.float64)
             if has_dup_xy:
-                _u_xy_r, _inv_r = np.unique(pts2_n, axis=0, return_inverse=True)
-                _nu_r = _u_xy_r.shape[0]
-                if _nu_r > k_d + 1:
-                    _ku_r = min(k_d, _nu_r - 1)
-                    _, _nn_r = cKDTree(_u_xy_r).query(_u_xy_r, k=_ku_r + 1, workers=nt)
-                    _W_s = sp.csr_matrix((_w_sig, (_inv_r, gs)), shape=(_nu_r, n_genes), dtype=np.float64)
-                    _W_s.sum_duplicates()
-                    _w_site_r = np.asarray(_W_s.sum(axis=1)).ravel()
-                    _rows_r = np.repeat(np.arange(_nu_r, dtype=np.int32), _ku_r)
-                    _cols_r = _nn_r[:, 1:].ravel().astype(np.int32)
-                    _A_r = sp.csr_matrix((np.ones(_rows_r.size, dtype=np.float64), (_rows_r, _cols_r)), shape=(_nu_r, _nu_r))
-                    _W_nb = _A_r @ _W_s
-                    _se_r = float(_W_s.multiply(_W_nb).dot(_wg_s).sum())
-                    _we_r = float(np.sum(_w_site_r * (_A_r @ _w_site_r)))
+                if can_index:
+                    planar = _Planar(pts2_n, k_d, nt)
+                    _se_r, _we_r = planar.sums(gs, _w_sig, _wg_s)
                 else:
-                    _se_r, _we_r = 0.0, 0.0
+                    _se_r, _we_r = _site_sums(pts2_n, gs, _w_sig, _wg_s, k_d, nt)
             else:
-                _se_r, _we_r, _ = kernels.pearson_homophily_sums(nn2, gs, _w_sig, _wg_s, k_d, nt)
+                _se_r, _we_r, _ = g2.moments(gs, _w_sig, _wg_s, k_d)
             if _we_r > 0.0:
                 _mup_r = float(np.sum((p_global ** 2) * _wg_s))
                 _dr_r = _we_r * float(np.sum(p_global * (1.0 - p_global) * _wg_s))
@@ -2199,6 +2427,8 @@ def _segment_single(
         s_pr_ev = 0.0
         kappa_prior = 0.0
 
+    if planar is None and can_index and (n_pr or has_dup_xy):
+        planar = _Planar(pts2_n, k_d, nt)
     # Continuous anisotropic z scaling on dimensionless unit-std zn (invariant to axial units)
     w_z_n = 0.0
     w_z = 0.0
@@ -2239,10 +2469,10 @@ def _segment_single(
                 sub_i = np.arange(n, dtype=np.int64)
             else:
                 sub_i = np.argsort(r2_all, kind="mergesort")[::stride].astype(np.int64)
-            dz_med = float(np.median(np.abs(zn[sub_i, None] - zn[nn2[sub_i, 1 : k_d + 1]])))
+            dz_med = float(np.median(np.abs(zn[sub_i, None] - zn[g2.rows(sub_i, 1, k_d)])))
             if dz_med > _EPS:
                 wg = np.ascontiguousarray(1.0 / (p_global + 1.0 / float(n_genes)), dtype=np.float64)
-                sc, wc_v, w2c, sf, wf_v, w2f = kernels.z_split_homophily_sums(nn2, zn, gs, ws, wg, k_d, dz_med, nt)
+                sc, wc_v, w2c, sf, wf_v, w2f = g2.moments(gs, ws, wg, k_d, zn, dz_med)
                 wc_s, wf_s = max(wc_v, _EPS), max(wf_v, _EPS)
                 rc, rf = sc / wc_s, sf / wf_s
                 mu_p = float(np.sum((p_global ** 2) * wg))
@@ -2258,20 +2488,21 @@ def _segment_single(
         w_z_n = kappa_prior * w_z_pr_n + (1.0 - kappa_prior) * w_z_sf_n
         w_z = _clamp_overflow((w_z_n / z_post_scale) / z_pre_scale)
 
+    d2_kd_pre = g2.radius(k_d) if n_pr > 0 else None
     if has_z_input and zn is not None and w_z_n > 1e-6:
         coords = np.ascontiguousarray(np.column_stack([xn, yn, zn * w_z_n]), dtype=np.float64)
-        d_m, nn_m = cKDTree(coords).query(coords, k=k_g + 1, workers=nt)
-        d_m = np.ascontiguousarray(d_m, dtype=np.float64)
-        nn_m = np.ascontiguousarray(nn_m, dtype=np.int64)
-        h_kde = max(_wquant_1d(d_m[:, k_d], _w_sig, 0.5, float(np.median(d_m[:, k_d])), kernels), 1e-6)
-        _, log_lam_s = kernels.compute_density_and_smooth(d_m, nn_m, ws, k_d, h_kde, nt)
-        d2_kd_pre = d2_n[:, k_d].copy() if n_pr > 0 else None
-        del d2_n, nn2
+        del xn, yn, zn, pts2_n, log_lam2_s
+        g2.close()
+        graph = _NativeGraph(coords, k_g + 1, None, nt, kernels)
+        kd_radius = graph.radius(k_d)
+        h_kde = max(_wquant_1d(kd_radius, _w_sig, 0.5, float(np.median(kd_radius)), kernels), 1e-6)
+        _, log_lam_s = graph.density(ws, k_d, h_kde)
+        del kd_radius
     else:
         coords = np.ascontiguousarray(np.column_stack([xn, yn]), dtype=np.float64)
-        d_m, nn_m, h_kde, log_lam_s = d2_n, nn2, 1.0, log_lam2_s
-        d2_kd_pre = d2_n[:, k_d] if n_pr > 0 else None
-    del dx_g, dy_g, r2_all
+        del xn, yn, zn, pts2_n
+        graph, h_kde, log_lam_s = g2, 1.0, log_lam2_s
+    del g2, dx_g, dy_g, r2_all
 
     dim = coords.shape[1]
     pi_0 = 0.5
@@ -2329,7 +2560,7 @@ def _segment_single(
         lam_pk_base = lam_bg
     lam_pk_thresh = np.ascontiguousarray(lam_pk_base * np.exp(-bf_gate_loc_i), dtype=np.float64)
     pk_seeds = _discover_density_peaks(
-        kernels, coords, log_lam_s, lam2, nn_m, prior_c, h_mode, r_nuc_med, lam_pk_thresh, kappa_prior, nt,
+        kernels, coords, log_lam_s, lam2, graph, prior_c, h_mode, r_nuc_med, lam_pk_thresh, kappa_prior, nt,
         g=gs, ws=ws, p_global=p_global, s_gene=s_gene,
     )
     n_pk = pk_seeds.shape[0]
@@ -2430,7 +2661,7 @@ def _segment_single(
         Pfg[pr_pos, 0] = kp_i
         P0[pr_pos] = 1.0 - kp_i
     if n_pk > 0:
-        seed_owner = kernels.seed_peak_owners(pk_seeds, nn_m, n_pr, k_d)
+        seed_owner = graph.owners(pk_seeds, n_pr, k_d)
         for s in range(k_cand):
             hit = (seed_owner > 0) & (cand[:, s] == seed_owner)
             if np.any(hit):
@@ -2499,6 +2730,7 @@ def _segment_single(
             d_kd_pre=d2_kd_pre, anc_c0=anc_c0_save,
             unanc_xy=(pts2_use[pk_seeds] if pk_seeds.size > 0 else None),
             raw_out=_raw_ab,
+            planar=planar,
         )
         annulus_W_med = float(np.median(W_pr)) * float(r0_diag)
         g_med = float(np.median(g_loc))
@@ -2508,24 +2740,34 @@ def _segment_single(
             surf_w_c[:n_pr] = W_pr
             surf_tau_c[:n_pr] = np.maximum(g_loc * math.sqrt(0.5 * math.pi), 1e-4)
     sigma_surf_init = float(sigma_surf_0)
-    del anc_c0_save, d2_kd_pre
+    del anc_c0_save, d2_kd_pre, planar
     h_ip = np.zeros(1, dtype=np.int64); h_x = np.empty(0, dtype=np.float64)
     h_y = np.empty(0, dtype=np.float64); h_val = np.empty(0, dtype=np.bool_)
     dz_empty = np.empty((1, 1), dtype=np.float64)
+    boundary = None
+    force_projection = False
+
     def _apply_hull_d_surf() -> None:
+        if boundary is not None:
+            boundary.apply(cand, d_surf, has_surf, nt)
+            return
         if n_pr <= 0 or not np.any(h_val):
             return
         if dim == 3:
-            dz_mat = np.zeros((n, k_cand), dtype=np.float64)
-            vm = (cand >= 1) & (cand <= n_pr)
-            if np.any(vm):
-                ri, si = np.nonzero(vm)
-                dz_mat[ri, si] = np.abs(coords[ri, 2] - mu_pr[cand[ri, si] - 1, 2])
-            kernels.compute_hull_d_surf(pts2_use, cand, d_surf, has_surf, True, dz_mat, h_ip, h_x, h_y, h_val, n_pr, nt)
+            for a in range(0, n, _KNN_CHUNK):
+                b = min(n, a + _KNN_CHUNK)
+                dz_mat = np.zeros((b - a, k_cand), dtype=np.float64)
+                c = cand[a:b]
+                ri, si = np.nonzero((c >= 1) & (c <= n_pr))
+                dz_mat[ri, si] = np.abs(coords[a + ri, 2] - mu_pr[c[ri, si] - 1, 2])
+                kernels.compute_hull_d_surf(pts2_use[a:b], c, d_surf[a:b], has_surf[a:b], True, dz_mat, h_ip, h_x, h_y, h_val, n_pr, nt)
         else:
             kernels.compute_hull_d_surf(pts2_use, cand, d_surf, has_surf, False, dz_empty, h_ip, h_x, h_y, h_val, n_pr, nt)
+
     if n_pr > 0:
         h_ip, h_x, h_y, h_val = _build_clipped_nuclear_hulls(pts2_use, prior_c, n_pr, nt, kernels)
+        if kernels is _cpp_mod and np.any(h_val):
+            boundary = kernels.Surface(coords, mu_pr, h_ip, h_x, h_y, h_val)
         _apply_hull_d_surf()
     damp = 1.0
     n_osc = 0
@@ -2537,17 +2779,35 @@ def _segment_single(
         _ac_bg_pre = np.ascontiguousarray(area_capped * s_eff_i, dtype=np.float64)
     else:
         _ws_bg_pre = ws; _wt_bg_pre = w_tot; _ac_bg_pre = area_capped
+    nn_m, d_m = graph.rank, graph.dist
+    del graph
+    tape = None
+    if kernels is _cpp_mod and nn_m.dtype == np.int32 and k_cand <= 32:
+        tape = kernels.RoundGraph(coords, nn_m, d_m, ws, prior_c, gs, h_kde, k_cand, n_cells, n_genes, nt, True)
+        nn_m = d_m = None
+    score = kernels.compute_log_affinities if tape is None else tape.logits
+
+    def cell_gene(c, p):
+        if tape is not None:
+            return tape.histogram(c, p)
+        return kernels.build_cell_gene_csr(c, p, gs, ws, n_cells, nt)
+
     for it in range(_MAX_OUTER):
         n_outer_done = it + 1
 
         if it >= 1 and n_cells > k_cand:
-            cand_new, d_surf, has_surf, Pfg = kernels.refresh_candidates_from_knn(
-                nn_m, d_m, cand, d_surf, has_surf, Pfg, prior_c, active, nt
-            )
-            cand_changed = not np.array_equal(cand_new, cand)
-            cand = cand_new
-            if cand_changed:
+            if tape is not None:
+                cand_changed = tape.refresh(cand, d_surf, has_surf, Pfg, active, None if force_projection else boundary)
+            else:
+                cand_new, d_surf, has_surf, Pfg = kernels.refresh_candidates_from_knn(
+                    nn_m, d_m, cand, d_surf, has_surf, Pfg, prior_c, active, nt
+                )
+                cand_changed = not np.array_equal(cand_new, cand)
+                cand = cand_new
+                del cand_new
+            if cand_changed and (tape is None or force_projection or boundary is None):
                 _apply_hull_d_surf()
+                force_projection = False
 
         m_nuc_c, m_cyto_c, mu_pos, prec_pos, logdet_pos = kernels.accumulate_moments_and_gaussians(
             coords, ws, prior_c, cand, Pfg, mu_init, sigma_iso, kappa_prior,
@@ -2612,7 +2872,7 @@ def _segment_single(
                     sigma_surf = max(kappa_prior * sig_new + (1.0 - kappa_prior) * sigma_surf_0, 1e-3)
 
         if use_gene:
-            indptr, indices, data = kernels.build_cell_gene_csr(cand, Pfg, gs, ws, n_cells, nt)
+            indptr, indices, data = cell_gene(cand, Pfg)
             X_cg = sp.csr_matrix((data, indices, indptr), shape=(n_cells, n_genes), copy=False)
             X_cg.has_sorted_indices = True
             if it in (0, 1, 2) or (it % 2 == 1 and final_flip >= 0.005):
@@ -2637,7 +2897,7 @@ def _segment_single(
             _raw_ab.clear()
 
         use_kde = it >= 1
-        if use_kde:
+        if use_kde and tape is None:
             kde_fg, kde_z = kernels.compute_kde_support(nn_m, d_m, ws, cand, Pfg, h_kde, nt)
         else:
             kde_fg, kde_z = empty_2d, empty_1d
@@ -2662,7 +2922,7 @@ def _segment_single(
             beta_g_vec = np.zeros(n_genes, dtype=np.float64)
         _pbg_use = (1.0 - beta_g_vec) * p_bg + beta_g_vec * p_global
         _pbg_use = _pbg_use / max(float(np.sum(_pbg_use)), _EPS)
-        L0, Lfg = kernels.compute_log_affinities(
+        L0, Lfg = score(
             coords, gs, ws, prior_c, lam2, cand, d_surf, Pfg,
             kde_fg, kde_z, use_kde, active,
             mu_pos, prec_pos, logdet_pos, logdet_ref,
@@ -2672,37 +2932,49 @@ def _segment_single(
             surf_w_c, surf_tau_c, kappa_prior, b_prior_bonus,
             log_lam_med, lam_bg_i, r_dens, bf_gate_i, (1.0 / float(k_d)) ** (1.0 - kappa_prior), p_avg, beta_g_vec, z_fg_n, z_fg_c, nt,
         )
+        del kde_fg, kde_z, lam_bg_i, _llb, X_cg, indptr, indices, data
 
         if n_pk > 0 and it >= 2 and np.any(active):
             med_m = float(np.median(cell_mass[active]))
             b_cap[n_pr:] = 2.0 * np.maximum(cell_mass[n_pr:], med_m)
 
-        P0_new, Pfg_new, v_dual, _ = kernels.solve_unbalanced_sinkhorn(
-            L0, Lfg, cand, ws, b_cap, active, gamma_ot, v_dual, it >= 1, _MAX_SINK, _SINK_TOL, nt
-        )
-        # Adaptive oscillation-aware damping: stays fast during monotone descent, damps 2-cycles
-        if damp < 1.0:
-            P0 = (1.0 - damp) * P0 + damp * P0_new
-            Pfg = (1.0 - damp) * Pfg + damp * Pfg_new
+        if tape is not None:
+            cur_cid, v_dual, _ = tape.balance(
+                L0, Lfg, cand, b_cap, active, gamma_ot, v_dual, it >= 1, _MAX_SINK, _SINK_TOL, P0, Pfg, damp
+            )
+            del L0, Lfg
         else:
-            P0, Pfg = P0_new, Pfg_new
-
-        cur_cid, cur_post = kernels.argmax_assign(cand, P0, Pfg, nt)
+            P0_new, Pfg_new, v_dual, _ = kernels.solve_unbalanced_sinkhorn(
+                L0, Lfg, cand, ws, b_cap, active, gamma_ot, v_dual, it >= 1, _MAX_SINK, _SINK_TOL, nt
+            )
+            del L0, Lfg
+            # Adaptive oscillation-aware damping: stays fast during monotone descent, damps 2-cycles
+            if damp < 1.0:
+                P0 = (1.0 - damp) * P0 + damp * P0_new
+                Pfg = (1.0 - damp) * Pfg + damp * Pfg_new
+            else:
+                P0, Pfg = P0_new, Pfg_new
+            del Pfg_new, P0_new
+            cur_cid, cur_post = kernels.argmax_assign(cand, P0, Pfg, nt)
         did_merge = False
         if it in (3, 6) and n_pk > 0:
             if use_gene:
-                mi, mj, md = kernels.build_cell_gene_csr(cand, Pfg, gs, ws, n_cells, nt)
+                mi, mj, md = cell_gene(cand, Pfg)
                 X_tmp = sp.csr_matrix((md, mj, mi), shape=(n_cells, n_genes), copy=False)
                 X_tmp.has_sorted_indices = True
             else:
-                X_tmp = X_cg
+                X_tmp = sp.csr_matrix((n_cells, n_genes), dtype=np.float64)
             cm_tmp = kernels.sinkhorn_col_mass(cand, Pfg, ws, n_cells)
             nm = _merge_compatible_peak_cells(
-                kernels, nn_m, log_lam_s, cur_cid, cand, Pfg, d_surf, has_surf,
+                kernels, nn_m if tape is None else tape.adjacent(k_d + 1), log_lam_s, cur_cid, cand, Pfg, d_surf, has_surf,
                 X_tmp, cm_tmp, m_nuc_c, active, p_global, alpha_knn, kappa_prior, k_d, use_gene, nt,
             )
+            del X_tmp, cm_tmp
+            if use_gene:
+                del mi, mj, md
             if nm > 0:
                 n_merges_total += nm
+                force_projection = True
                 did_merge = True
                 cur_cid, cur_post = kernels.argmax_assign(cand, P0, Pfg, nt)
 
@@ -2720,48 +2992,64 @@ def _segment_single(
                 break
         prev_cid = cur_cid
 
+    del d_surf, has_surf, nn_m, d_m, tape, score, cell_gene
     cid_s, post_s = kernels.argmax_assign(cand, P0, Pfg, nt)
-    if np.any(cid_s > 0):
-        pos = cid_s > 0
-        uc, inv = np.unique(cid_s[pos], return_inverse=True)
-        w_uc = np.bincount(inv, weights=ws[pos], minlength=uc.shape[0])
-        floors = np.where(uc <= n_pr, min_mass_pr, min_cell_mass)
-        keep_uc = w_uc >= floors
-        remap = np.zeros(uc.shape[0], dtype=np.int64)
-        if preserve_prior_ids:
-            # Map kept prior cells to their original global prior ID; unanchored cells to negative temp IDs
-            next_new = 1
-            for idx_u, c_val in enumerate(uc):
-                if not keep_uc[idx_u]:
-                    continue
-                if c_val <= n_pr:
-                    remap[idx_u] = int(orig_prior_by_canon[int(c_val) - 1])
-                else:
-                    remap[idx_u] = -next_new
-                    next_new += 1
+    del cand, Pfg
+    if kernels is _cpp_mod and max(_n_orig_s, n_cells) < np.iinfo(np.int32).max:
+        out_cid, out_post, out_p0, n_final = kernels.restore(
+            cid_s,
+            post_s,
+            P0,
+            ws,
+            row_order,
+            orig_prior_by_canon,
+            _coal_inv_s if _coal_inv_s is not None else np.empty(0, dtype=np.int64),
+            n_cells,
+            min_mass_pr,
+            min_cell_mass,
+            preserve_prior_ids,
+        )
+    else:
+        if np.any(cid_s > 0):
+            pos = cid_s > 0
+            uc, inv = np.unique(cid_s[pos], return_inverse=True)
+            w_uc = np.bincount(inv, weights=ws[pos], minlength=uc.shape[0])
+            floors = np.where(uc <= n_pr, min_mass_pr, min_cell_mass)
+            keep_uc = w_uc >= floors
+            remap = np.zeros(uc.shape[0], dtype=np.int64)
+            if preserve_prior_ids:
+                next_new = 1
+                for idx_u, c_val in enumerate(uc):
+                    if not keep_uc[idx_u]:
+                        continue
+                    if c_val <= n_pr:
+                        remap[idx_u] = int(orig_prior_by_canon[int(c_val) - 1])
+                    else:
+                        remap[idx_u] = -next_new
+                        next_new += 1
+            else:
+                remap[keep_uc] = np.arange(1, int(np.sum(keep_uc)) + 1, dtype=np.int64)
+            cid_clean = np.zeros(n, dtype=np.int64)
+            cid_clean[pos] = remap[inv]
+            dropped = pos & (cid_clean == 0)
+            post_s = np.where(dropped, np.clip(P0, 0.0, 1.0), np.clip(post_s, 0.0, 1.0))
+            cid_s = cid_clean
+            n_final = int(np.sum(keep_uc))
         else:
-            remap[keep_uc] = np.arange(1, int(np.sum(keep_uc)) + 1, dtype=np.int64)
-        cid_clean = np.zeros(n, dtype=np.int64)
-        cid_clean[pos] = remap[inv]
-        dropped = pos & (cid_clean == 0)
-        post_s = np.where(dropped, np.clip(P0, 0.0, 1.0), np.clip(post_s, 0.0, 1.0))
-        cid_s = cid_clean
-        n_final = int(np.sum(keep_uc))
-    else:
-        post_s = np.clip(P0, 0.0, 1.0)
-        n_final = 0
+            post_s = np.clip(P0, 0.0, 1.0)
+            n_final = 0
 
-    out_cid = np.empty(_n_orig_s, dtype=np.int64)
-    out_post = np.empty(_n_orig_s, dtype=np.float64)
-    out_p0 = np.empty(_n_orig_s, dtype=np.float64)
-    if _coal_inv_s is not None:
-        out_cid[row_order] = cid_s[_coal_inv_s]
-        out_post[row_order] = post_s[_coal_inv_s]
-        out_p0[row_order] = np.clip(P0[_coal_inv_s], 0.0, 1.0)
-    else:
-        out_cid[row_order] = cid_s
-        out_post[row_order] = post_s
-        out_p0[row_order] = np.clip(P0, 0.0, 1.0)
+        out_cid = np.empty(_n_orig_s, dtype=np.int64)
+        out_post = np.empty(_n_orig_s, dtype=np.float64)
+        out_p0 = np.empty(_n_orig_s, dtype=np.float64)
+        if _coal_inv_s is not None:
+            out_cid[row_order] = cid_s[_coal_inv_s]
+            out_post[row_order] = post_s[_coal_inv_s]
+            out_p0[row_order] = np.clip(P0[_coal_inv_s], 0.0, 1.0)
+        else:
+            out_cid[row_order] = cid_s
+            out_post[row_order] = post_s
+            out_p0[row_order] = np.clip(P0, 0.0, 1.0)
 
     nan_count = int(np.sum(~np.isfinite(out_post)))
     diag: dict[str, Any] = {

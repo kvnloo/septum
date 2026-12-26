@@ -2,6 +2,15 @@
 
 All notable changes to SEPTUM are documented here.
 
+## 0.13.0 (2026-12-25)
+
+### Performance, host memory, portability, and concurrency
+- **Portable `libomp`-free C++20 (`std::thread`) engine (`team.hpp`):** Replaces OpenMP across both core segmentation (`_core.cpp`, `round_graph.hpp`) and blind stain registration (`_stain.cpp`) with a single joinable, call-scoped C++20 thread team (zero global pools, zero detached threads), eliminating `libomp` on Linux and macOS and applying `-ffp-contract=off` / `/fp:strict` to both extensions.
+- **Compact `int32` k-NN, native `RoundGraph`/`Surface`, and lazy tiled weights:** Accelerates 8-thread CPU segmentation by 1.26x–1.44x in prior mode (1.13x–1.19x stain-free) and cuts peak host RAM (`VmHWM`) by 31.8%–37.2% on CosMx tissues (1.15M prior: `19.13 -> 13.32 s`, `2834.5 -> 1794.9 MB`; 3.27M tiled prior: `61.64 -> 49.02 s`, `1590.0 -> 1084.2 MB`; 3.27M tiled SF: `150.49 -> 132.95 s`, `1488.6 -> 996.5 MB`), keeping cell assignments identical to 0.12.0 (posteriors bit-identical at 1 BLAS thread; within `8.02e-12` vs. default multi-threaded BLAS in 0.12.0).
+- **Urgent OpenBLAS 0.3.29 concurrency fix (`src/septum/_blas_guard.py`):** Direct ref-counted `ctypes` single-thread BLAS guard wrapping both `segment()` and `locate_stain()`, using strictly C-ABI entry points (including per-thread `MKL_Set_Num_Threads_Local` plus global `MKL_Set_Num_Threads` save/restore on MKL installs) and restoring prior BLAS counts cleanly on exit and across `fork()`.
+- **Exact `locate_stain` parity & threading:** Blind 2D stain registration outputs remain 100% bit-identical to 0.12.0 (`9.53 -> 9.78 s` lung 12 FOV 1, `5.26 -> 5.56 s` lung 6 FOV 1, `8.45 -> 9.10 s` lung 9 FOV 1; 3x AB/BA 8t).
+- **Packaging & input hardening:** Declares all active C++ headers in `setup.py` `depends` and `MANIFEST.in`, validates `uint64` bounds before `int64` casting in `segment()`, validates CSR canonical sorting on both dense and sparse `RoundGraph` paths, and keeps all 29 open empirical constants (33 with 4 derived multipliers) unchanged from 0.12.0.
+
 ## 0.12.0 (2026-12-25)
 
 - **Zero-Numba C++20/OpenMP blind 2D nuclear-stain registration (`src/septum/stainmap.py`, `src/septum/_core.cpp`, `src/septum/__init__.py`):** Exposes top-level `septum.locate_stain(x, y, gene, nucleus, field=None, n_threads=4)` and `septum.relabel_stain(x, y, labels, displacement, radius, n_threads=4)` using pure C++20/OpenMP kernels (zero Numba dependency, zero JIT stall, thread-count invariance (exact `1t == Nt` on Linux x86_64, within `1e-6 um` float32 FFT rounding on Apple Silicon macOS, and exact bit-identical relabeled cell IDs across platforms), `0/100` max-flow mismatches vs. `scipy.sparse.csgraph.maximum_flow`, `max_abs_err = 4.27e-11` vs. quadrature across 120 evidence cases).

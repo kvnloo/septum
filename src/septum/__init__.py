@@ -5,13 +5,14 @@ from typing import Sequence
 
 import numpy as np
 
+from ._blas_guard import single_thread_blas
 from .io import load_transcripts
 from .result import SegmentationResult, _cell_polygons_geojson
 from .solver import _VALID_BACKENDS, _segment_single
 from .stainmap import locate_stain, relabel_stain
 from .tiling import TILE_TRIGGER_N, segment_tiled
 
-__version__ = "0.12.0"
+__version__ = "0.13.0"
 __all__ = [
     "__version__",
     "SegmentationResult",
@@ -57,7 +58,7 @@ def segment(
         ``"reference"``.
     n_threads:
         Number of CPU worker threads (``>= 1``). CPU results are bit-identical
-        across thread counts.
+        across thread counts on the same machine and BLAS setting.
     gene_names:
         Optional metadata labels attached to :class:`SegmentationResult`.
     compute_polygons:
@@ -84,12 +85,15 @@ def segment(
         raise ValueError("x, y, and gene_id must have identical lengths.")
     if not (np.all(np.isfinite(x_arr)) and np.all(np.isfinite(y_arr))):
         raise ValueError("x and y must contain only finite values.")
+    tiled = n > TILE_TRIGGER_N and backend != "reference"
     if n > 0:
         if not np.issubdtype(g_raw.dtype, np.integer):
             raise ValueError("gene_id must have an integer dtype.")
-        g_arr = g_raw.astype(np.int64, copy=False)
-        if np.any(g_arr < 0):
+        if int(g_raw.min()) < 0:
             raise ValueError("gene_id must be non-negative.")
+        if int(g_raw.max()) > np.iinfo(np.int64).max:
+            raise ValueError("gene_id values must fit in signed int64.")
+        g_arr = g_raw if tiled else g_raw.astype(np.int64, copy=False)
     else:
         g_arr = np.empty(0, dtype=np.int64)
 
@@ -109,9 +113,11 @@ def segment(
         if n > 0:
             if not np.issubdtype(pr_raw.dtype, np.integer):
                 raise ValueError("prior_cell_id must have an integer dtype.")
-            pr_arr = pr_raw.astype(np.int64, copy=False)
-            if np.any(pr_arr < 0):
+            if int(pr_raw.min()) < 0:
                 raise ValueError("prior_cell_id must be non-negative.")
+            if int(pr_raw.max()) > np.iinfo(np.int64).max:
+                raise ValueError("prior_cell_id values must fit in signed int64.")
+            pr_arr = pr_raw.astype(np.int64, copy=False)
         else:
             pr_arr = np.empty(0, dtype=np.int64)
     else:
@@ -126,7 +132,8 @@ def segment(
         if np.any(w_arr <= 0.0):
             raise ValueError("weights must be strictly positive.")
     else:
-        w_arr = np.ones(n, dtype=np.float64)
+        # Materialize weights per tile on large runs rather than allocating N float64s up front.
+        w_arr = np.broadcast_to(np.float64(1.0), (n,)) if tiled else np.ones(n, dtype=np.float64)
 
     if gene_names is not None:
         gnames_tup = tuple(str(g) for g in gene_names)
@@ -136,14 +143,15 @@ def segment(
         gnames_tup = None
 
     nt = int(n_threads)
-    if n == 0:
-        cid = np.empty(0, dtype=np.int64)
-        post = np.empty(0, dtype=np.float64)
-        diag = {"n_tx": 0, "n_cells": 0, "backend": backend, "converged": True, "nan_count": 0}
-    elif n > TILE_TRIGGER_N and backend != "reference":
-        cid, post, diag = segment_tiled(x_arr, y_arr, g_arr, z_arr, pr_arr, w_arr, backend, nt)
-    else:
-        cid, post, diag = _segment_single(x_arr, y_arr, g_arr, z_arr, pr_arr, w_arr, backend, nt)
+    with single_thread_blas():
+        if n == 0:
+            cid = np.empty(0, dtype=np.int64)
+            post = np.empty(0, dtype=np.float64)
+            diag = {"n_tx": 0, "n_cells": 0, "backend": backend, "converged": True, "nan_count": 0}
+        elif tiled:
+            cid, post, diag = segment_tiled(x_arr, y_arr, g_arr, z_arr, pr_arr, w_arr, backend, nt)
+        else:
+            cid, post, diag = _segment_single(x_arr, y_arr, g_arr, z_arr, pr_arr, w_arr, backend, nt)
 
     polys = _cell_polygons_geojson(x_arr, y_arr, cid) if compute_polygons else None
     return SegmentationResult(
