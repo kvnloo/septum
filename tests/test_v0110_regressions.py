@@ -142,6 +142,27 @@ def test_split_row_coalescing_single_occurrence_genes_sharing_one_spot() -> None
                     assert np.array_equal(r.posterior, r0.posterior[src])
 
 
+def test_uneven_split_rows_keep_cells_when_one_row_priors_share_a_spot() -> None:
+    """Pieces that add up to the original weight give the unsplit rows' output, on continuous and integer-pixel coordinates."""
+    x0, y0, g0, _, pr0 = _make_planted_cells(tx_per_cell=45, n_cells=16, n_genes=30, seed=401, box=90.0)
+    rng = np.random.default_rng(401)
+    twin = np.repeat(rng.choice(x0.size, 40, replace=False), 2)
+    g = np.r_[g0, np.repeat(rng.integers(0, 30, 40), 2)].astype(np.int32)
+    pr = np.r_[pr0, pr0.max() + 1 + np.arange(twin.size)]
+    n = g.size
+    for px in (0.0, 40.0):
+        x, y = (np.round(x0 * px), np.round(y0 * px)) if px else (x0, y0)
+        x, y = np.r_[x, x[twin]], np.r_[y, y[twin]]
+        r0 = septum.segment(x, y, g, prior_cell_id=pr, n_threads=2)
+        assert r0.n_cells > 0
+        for parts in ((0.3, 0.7), (0.1, 0.2, 0.7), (0.1,) * 10):
+            o = rng.permutation(n * len(parts))
+            src, w = np.tile(np.arange(n), len(parts))[o], np.repeat(parts, n)[o]
+            r = septum.segment(x[src], y[src], g[src], prior_cell_id=pr[src], weights=w, n_threads=2)
+            assert np.array_equal(r.cell_id, r0.cell_id[src]), (px, parts)
+            assert np.array_equal(r.posterior, r0.posterior[src]), (px, parts)
+
+
 def test_huber_white_offdiag_sqrt4_scale_invariance_and_jittered_dups() -> None:
     """Exact sqrt(4*t_v2) O(nc^2)/O(ng^2) parity, uniform weight-scale invariance (w=0.03), and jittered dup rejection."""
     rng = np.random.default_rng(7)
