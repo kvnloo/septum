@@ -13,7 +13,7 @@ Given `N` transcript entries `(x_i, y_i, g_i)` with optional axial coordinate `z
    - `g_mx = round(sum_{g_i=g} w_i x_{s,i} / (f_g S_xy), 10)`
    - `g_my = round(sum_{g_i=g} w_i y_{s,i} / (f_g S_xy), 10)`
    - `g_mr2 = round(sum_{g_i=g} w_i (x_{s,i}^2 + y_{s,i}^2) / (f_g S_xy^2), 10)`
-   After applying `_canonicalize_axes(x_s, y_s, w)` (PR #12: exact in-plane single-tile $D_4$ dihedral canonicalization of axis signs and swap; not `z`-mirror), after distinct-coordinate median centering (`np.median(np.unique(...))`), rows are sorted with `np.lexsort((w, first_g[g], pr_key, rank_g[g], z_c, y_s, x_s))` where `pr_key` is the geometry-canonical prior ID (PR #11), `rank_g` is the dense rank of `(round(f_g, 10), g_mx, g_my, g_mr2)`, and `first_g` is the gene's first input row (it keeps genes with equal signatures at one spot from interleaving), followed by an `O(N)` adjacent scan coalescing identical `(x_s, y_s, [z_n], g, pr)` rows by summing their weights.
+   After applying `_canonicalize_axes(x_s, y_s, w)` (PR #12: exact in-plane single-tile $D_4$ dihedral canonicalization of axis signs and swap; not `z`-mirror), after distinct-coordinate median centering (`np.median(np.unique(...))`), rows are sorted with `np.lexsort((w, pr_key, g_mr2[g], g_my[g], g_mx[g], round(f_g[g], 10), z_c, y_s, x_s))` where `pr_key` is the geometry-canonical prior ID (PR #11), followed by an `O(N)` adjacent scan coalescing identical `(x_s, y_s, [z_n], g, pr)` rows by summing their weights.
 
 ## 2. Scale Normalization and Local 2D Density
 
