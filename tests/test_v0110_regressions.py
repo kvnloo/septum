@@ -163,6 +163,15 @@ def test_uneven_split_rows_keep_cells_when_one_row_priors_share_a_spot() -> None
             assert np.array_equal(r.posterior, r0.posterior[src]), (px, parts)
 
 
+def test_fewer_than_three_merged_rows_keep_usual_diagnostics() -> None:
+    """Rows that merge to one or two spots still return the full diagnostics, with n_tx counting input rows."""
+    for n, key in ((1, "degenerate_coords"), (2, "n_genes")):
+        x, y, g = np.tile(np.arange(n, dtype=float), 3), np.zeros(3 * n), np.zeros(3 * n, np.int32)
+        r = septum.segment(x, y, g, weights=np.full(3 * n, 0.5))
+        assert r.n_cells == 0 and np.all(r.cell_id == 0)
+        assert r.diagnostics["n_tx"] == 3 * n and key in r.diagnostics, r.diagnostics
+
+
 def test_huber_white_offdiag_sqrt4_scale_invariance_and_jittered_dups() -> None:
     """Exact sqrt(4*t_v2) O(nc^2)/O(ng^2) parity, uniform weight-scale invariance (w=0.03), and jittered dup rejection."""
     rng = np.random.default_rng(7)
